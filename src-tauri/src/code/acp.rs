@@ -140,6 +140,7 @@ pub enum CodeEvent {
         kind: String,
         resets_at: Option<u64>,
         reset_from_clock: bool,
+        facts: FailureFacts,
     },
     #[serde(rename_all = "camelCase")]
     PromptDone {
@@ -721,6 +722,58 @@ fn code_of(v: &Value) -> Option<String> {
     is_code_token(&out).then_some(out)
 }
 
+/// What the log says about a failed turn besides its kind: numbers, and words from this file. The
+/// agent's text can hold an account, a path or a message, so nothing is ever copied from it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FailureFacts {
+    /// The JSON-RPC error code, if it is a reserved one.
+    pub code: Option<i32>,
+    pub http_status: Option<u16>,
+    /// Which of the known beginnings the text has (see [`failure_cause`]).
+    pub cause: &'static str,
+    /// The text's length in characters, at most [`MAX_TEXT_LEN`].
+    pub text_len: usize,
+    /// Tool calls without a result in the history of a request Patchbay's agent got an HTTP 400 for.
+    pub open_calls: Option<u64>,
+}
+
+const MAX_TEXT_LEN: usize = 99_999;
+
+impl FailureFacts {
+    fn of(e: &acp::Error) -> Self {
+        let status = e.message.rsplit_once("(HTTP ").and_then(|(_, t)| t.split(')').next()?.parse().ok());
+        let http_status = status.filter(|s| (100..=599).contains(s));
+        FailureFacts {
+            code: Some(i32::from(e.code)).filter(|c| crate::turn_failure::is_reserved_rpc_code(*c)),
+            http_status,
+            cause: failure_cause(&e.message, http_status.is_some()),
+            text_len: e.message.chars().take(MAX_TEXT_LEN).count(),
+            // A count. Anything larger is not from Patchbay's agent and could be an account number.
+            open_calls: e.data.as_ref().and_then(|d| d["openCalls"].as_u64()).filter(|n| *n < 10_000),
+        }
+    }
+}
+
+/// A fixed word for how a failure's text begins; the texts are the ones Patchbay's own agent writes.
+fn failure_cause(text: &str, http: bool) -> &'static str {
+    const STARTS: [(&str, &str); 9] = [
+        ("no response for ", "no_response"),
+        ("no data for ", "no_data"),
+        ("stream error: ", "stream_error"),
+        ("the stream ended ", "stream_ended"),
+        ("request failed: ", "request_failed"),
+        ("the server answered a redirect", "redirect"),
+        ("Context overflow occurred and compaction failed", "compaction_failed"),
+        ("the turn ended without a result", "turn_crashed"),
+        ("the prompt is empty", "empty_prompt"),
+    ];
+    match STARTS.iter().find(|(start, _)| text.starts_with(start)) {
+        Some((_, word)) => word,
+        None if http => "http_status",
+        None => "other",
+    }
+}
+
 /// What went wrong with a turn, as a structured code, plus when the agent says it may be retried
 /// (epoch seconds or milliseconds as sent, or an RFC 3339 time). Reads `data.errorKind`, `data.codex_error_info` / `data.codexErrorInfo` and
 /// `data.error_kind` when they are code tokens (Claude's and Codex's own names, `usage_limit_exceeded`
@@ -758,8 +811,9 @@ fn structured_reset(e: &acp::Error) -> Option<u64> {
 
 /// `data` fields that only code reads, each with the shape agents send it in. The last four come with
 /// Claude's used-up plan limits (`-32003`), whose message already says what happened.
-const CODE_ONLY_DATA: [(&str, fn(&Value) -> bool); 5] = [
+const CODE_ONLY_DATA: [(&str, fn(&Value) -> bool); 6] = [
     ("errorKind", |_| true),
+    ("openCalls", Value::is_u64),
     ("rateLimit", |v| v["status"].as_str().is_some_and(is_code_token)),
     ("poolId", |v| v.as_str().is_some_and(is_code_token)),
     ("meterId", |v| v.as_str().is_some_and(is_code_token)),
@@ -771,24 +825,25 @@ fn rfc3339_secs(v: &Value) -> Option<u64> {
     chrono::DateTime::parse_from_rfc3339(v.as_str()?).ok()?.timestamp().try_into().ok()
 }
 
-/// The text to show for a failed turn. `data` with only an `errorKind` (and a limit's fields) is for
+/// The text to show for a failed turn. `data` with only an `errorKind` or `openCalls` (and a limit's fields) is for
 /// code, so the message stands alone; any other `data` can hold details and is shown with it.
 fn turn_error_text(e: &acp::Error) -> String {
     let only_kind = e.data.as_ref().and_then(Value::as_object).is_some_and(|d| {
-        d.contains_key("errorKind")
+        (d.contains_key("errorKind") || d.contains_key("openCalls"))
             && d.iter().all(|(k, v)| CODE_ONLY_DATA.iter().any(|(name, shape)| name == k && shape(v)))
     });
     if only_kind && !e.message.is_empty() { e.message.clone() } else { e.to_string() }
 }
 
 /// The delivery log's record that the turn for `msg` failed (see `CodeEvent::TurnFailed`).
-fn turn_failed(msg: &UserMessage, kind: &str, resets_at: Option<u64>, reset_from_clock: bool) -> CodeEvent {
+fn turn_failed(msg: &UserMessage, kind: &str, resets_at: Option<u64>, reset_from_clock: bool, facts: FailureFacts) -> CodeEvent {
     CodeEvent::TurnFailed {
         prompt_id: msg.id.clone(),
         origin: msg.origin.clone(),
         kind: kind.to_owned(),
         resets_at,
         reset_from_clock,
+        facts,
     }
 }
 
@@ -818,7 +873,7 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
                 Ok(r) => r,
                 Err(e) => {
                     emit(sink, csid, CodeEvent::Error { message: format!("{e:#}") });
-                    emit(sink, csid, turn_failed(&msg, "bad_request", None, false));
+                    emit(sink, csid, turn_failed(&msg, "bad_request", None, false, Default::default()));
                     emit(sink, csid, CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None });
                     break false;
                 }
@@ -861,7 +916,7 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
                         ctx.auth_lost.set(true);
                         emit(sink, csid, CodeEvent::AuthRequired { message, methods: ctx.auth_methods.clone() });
                     }
-                    emit(sink, csid, turn_failed(&msg, "auth_required", None, false));
+                    emit(sink, csid, turn_failed(&msg, "auth_required", None, false, FailureFacts::of(&e)));
                     emit(sink, csid, CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None });
                     break false;
                 }
@@ -880,14 +935,14 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
                     // The mode may have changed since the first try.
                     if let Some(message) = ctx.refuse(&msg) {
                         emit(sink, csid, CodeEvent::Error { message });
-                        emit(sink, csid, turn_failed(&msg, "mode_changed", None, false));
+                        emit(sink, csid, turn_failed(&msg, "mode_changed", None, false, FailureFacts::of(&e)));
                         emit(sink, csid, CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None });
                         break false;
                     }
                 }
                 Err(e) if is_session_lost(&e) => {
                     emit(sink, csid, CodeEvent::SessionLost { message: msg.clone(), error: turn_error_text(&e) });
-                    emit(sink, csid, turn_failed(&msg, "session_lost", None, false));
+                    emit(sink, csid, turn_failed(&msg, "session_lost", None, false, FailureFacts::of(&e)));
                     emit(sink, csid, CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None });
                     break false;
                 }
@@ -903,7 +958,7 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
                     };
                     emit(sink, csid, CodeEvent::Error { message });
                     let (kind, resets_at) = failure_kind(&e);
-                    emit(sink, csid, turn_failed(&msg, &kind, resets_at, resets_at.is_some() && structured_reset(&e).is_none()));
+                    emit(sink, csid, turn_failed(&msg, &kind, resets_at, resets_at.is_some() && structured_reset(&e).is_none(), FailureFacts::of(&e)));
                     emit(sink, csid, CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None });
                     break false;
                 }
@@ -4710,7 +4765,7 @@ pub(crate) mod tests {
         CodexPrompt,
         AgentCmd, AuthChoice, CodeEvent, ConfigIds, Delivery, Envelope, RewindPoint, SessionConfig, SpawnSpec, Steer,
         Steered, UserMessage, auth_choices, auth_metas, is_retriable_transport, is_session_lost, merge_config, pick_rewind_point,
-        steer_outcome, terminal_auth_command, failure_kind, is_code_token,
+        steer_outcome, terminal_auth_command, failure_kind, is_code_token, FailureFacts,
         terminate_agent_group, next_startup_or_command, drain_startup_commands,
         take_buffered_startup_command, StartupDrain,
     };
@@ -8294,7 +8349,7 @@ for line in sys.stdin:
     /// Run one turn of Patchbay's own agent in which the model makes each of `calls` (a tool and its
     /// input) in a step of its own, then answers the next request with `last`.
     fn native_turn(calls: &[(&str, Value)], last: &str) -> (crate::turn_failure::TurnEnded, Vec<String>) {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let dir = crate::test_support::TestDir::new("pb", "nativelimit");
         std::fs::create_dir_all(&dir).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -8316,26 +8371,54 @@ for line in sys.stdin:
         let server = std::thread::spawn(move || {
             for reply in replies {
                 let (mut sock, _) = listener.accept().unwrap();
-                let (mut seen, mut chunk) = (Vec::new(), [0u8; 8192]);
-                loop {
-                    let n = sock.read(&mut chunk).unwrap();
-                    seen.extend_from_slice(&chunk[..n]);
-                    let text = String::from_utf8_lossy(&seen);
-                    let Some((head, _)) = text.split_once("\r\n\r\n") else { continue };
-                    let len: usize = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok()).unwrap_or(0);
-                    if n == 0 || seen.len() >= head.len() + 4 + len {
-                        break;
-                    }
-                }
+                read_model_request(&mut sock);
                 sock.write_all(reply.as_bytes()).unwrap();
             }
         });
         let events: Events = Arc::default();
         let ev = events.clone();
+        let (tx, thread) = spawn_native(&dir, base_url, "cs", Arc::new(move |e: Envelope| ev.lock().unwrap().push(e.event)));
+        wait_for(&events, "sessionReady", |evs| evs.iter().any(|e| matches!(e, CodeEvent::SessionReady { .. })));
+        send_prompt(&tx, "go");
+        wait_for(&events, "promptDone", |evs| evs.iter().any(prompt_done));
+        tx.send(AgentCmd::Shutdown).unwrap();
+        thread.join().unwrap();
+        server.join().unwrap();
+        let shown = events.lock().unwrap().iter().filter_map(|e| if let CodeEvent::Error { message } = e { Some(message.clone()) } else { None }).collect();
+        (ended_turn(&events), shown)
+    }
+
+    /// Read one HTTP request; its body.
+    pub(crate) fn read_model_request(sock: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let (mut seen, mut chunk) = (Vec::new(), [0u8; 8192]);
+        loop {
+            let n = sock.read(&mut chunk).unwrap();
+            seen.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&seen);
+            let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                assert!(n > 0, "the request ended in its headers");
+                continue;
+            };
+            let len: usize = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok()).unwrap_or(0);
+            if n == 0 || seen.len() >= head.len() + 4 + len {
+                return body.to_owned();
+            }
+        }
+    }
+
+    /// Patchbay's own agent as session `id`, on the model server at `base_url`. Every tool call is allowed.
+    pub(crate) fn spawn_native(
+        dir: &std::path::Path,
+        base_url: String,
+        id: &str,
+        sink: crate::code::acp::Sink,
+    ) -> (tokio::sync::mpsc::UnboundedSender<AgentCmd>, std::thread::JoinHandle<()>) {
+        crate::test_support::isolate_agent_world();
         let host = Arc::new(LimitHost { base_url, dir: dir.to_path_buf() });
-        let (tx, thread) = super::spawn(SpawnSpec {
-            sink: Arc::new(move |e: Envelope| ev.lock().unwrap().push(e.event)),
-            code_session_id: "cs".into(),
+        super::spawn(SpawnSpec {
+            sink,
+            code_session_id: id.into(),
             agent: "patchbay".into(),
             launch: crate::code::agents::Launch {
                 program: "patchbay".into(),
@@ -8364,15 +8447,43 @@ for line in sys.stdin:
             process_group: Arc::default(),
             group_stop_failed: Arc::default(),
             stop_requested: Arc::default(),
-        });
-        wait_for(&events, "sessionReady", |evs| evs.iter().any(|e| matches!(e, CodeEvent::SessionReady { .. })));
-        send_prompt(&tx, "go");
-        wait_for(&events, "promptDone", |evs| evs.iter().any(prompt_done));
-        tx.send(AgentCmd::Shutdown).unwrap();
-        thread.join().unwrap();
-        server.join().unwrap();
-        let shown = events.lock().unwrap().iter().filter_map(|e| if let CodeEvent::Error { message } = e { Some(message.clone()) } else { None }).collect();
-        (ended_turn(&events), shown)
+        })
+    }
+
+    /// The kind and facts the log gets for an agent's error. `kind`: what it names in its data, if any.
+    pub(crate) fn failure_of(code: i32, text: &str, mut data: Value, kind: &str) -> (String, FailureFacts) {
+        if !kind.is_empty() {
+            data = json!({ "errorKind": kind });
+        }
+        let e = super::acp::Error::new(code, text).data(data);
+        (failure_kind(&e).0, FailureFacts::of(&e))
+    }
+
+    /// Every failed turn's facts are numbers and our own words, whatever the agent wrote.
+    #[test]
+    fn the_facts_of_a_failure_hold_none_of_its_text() {
+        let of = |text: &str, data: Value| FailureFacts::of(&super::acp::Error::new(-32603, text).data(data));
+        let bad = of("The request was refused. (HTTP 400)", json!({ "openCalls": 2 }));
+        assert_eq!(bad, FailureFacts { code: Some(-32603), http_status: Some(400), cause: "http_status", text_len: 35, open_calls: Some(2) });
+        for (text, cause) in [
+            ("no response for 30s", "no_response"),
+            ("request failed: /Users/someone/x (POST https://acme.example/v1)", "request_failed"),
+            ("Context overflow occurred and compaction failed: x (original error: y (HTTP 413))", "compaction_failed"),
+            ("/Users/someone/secret someone@example.test", "other"),
+        ] {
+            let facts = of(text, json!({ "openCalls": "sk-planted" }));
+            assert_eq!((facts.cause, facts.open_calls), (cause, None), "{text}");
+        }
+        assert_eq!(of("x", json!({ "openCalls": 5_551_234_567u64 })).open_calls, None);
+        assert_eq!(of("(HTTP 99999)", Value::Null).http_status, None);
+        assert_eq!(of("(HTTP sk-planted)", Value::Null).http_status, None);
+        // Only the codes JSON-RPC reserves, and a capped length.
+        let code = |n: i32| FailureFacts::of(&super::acp::Error::new(n, "x")).code;
+        assert_eq!([-33000, -32999, -32000, -31999, 1_234_567_890].map(code), [None, Some(-32999), Some(-32000), None, None]);
+        assert_eq!(of(&"x".repeat(100_000), Value::Null).text_len, 99_999);
+        // The number is for the log: what the reader sees stays the message alone.
+        let e = super::acp::Error::new(-32603, "Refused. (HTTP 400)").data(json!({ "openCalls": 0 }));
+        assert_eq!(super::turn_error_text(&e), "Refused. (HTTP 400)");
     }
 
     /// The whole way from a provider's 429 to the re-wake decision, through Patchbay's own agent: only a

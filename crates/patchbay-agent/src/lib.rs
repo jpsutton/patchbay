@@ -23,6 +23,8 @@ mod prompts;
 mod reqlog;
 mod rpc;
 mod session;
+#[cfg(test)]
+mod stop_tests;
 mod store;
 mod subagent;
 #[cfg(test)]

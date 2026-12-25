@@ -287,6 +287,25 @@ impl Session {
         turn.abort();
     }
 
+    /// Answer the tool calls a stop left without a result, here and in the transcript. Call before
+    /// anything is added to a history whose turn may have been aborted.
+    pub async fn answer_open_calls(&self) {
+        let mut st = self.state.lock().await;
+        if answer_dangling_calls(&mut st.messages)
+            && let Some(m) = st.messages.last()
+        {
+            self.store.append(&Entry::Msg { m: m.clone() });
+        }
+    }
+
+    /// Add a message to the history and to the transcript. The lock comes first: a turn aborted
+    /// while it waits for it has then written neither, so the two never differ.
+    pub async fn record(&self, m: Message) {
+        let mut st = self.state.lock().await;
+        self.store.append(&Entry::Msg { m: m.clone() });
+        st.messages.push(m);
+    }
+
     /// Take the messages steered in so far, as parts for the next user message: each behind a
     /// note that says it arrived mid-turn. Empty when none came. `close`: the turn ends unless
     /// something came, so stop taking more.
@@ -563,6 +582,8 @@ pub struct Restored {
     pub messages: Vec<Message>,
     pub goal: Option<crate::goal::Goal>,
     pub frozen: Option<Frozen>,
+    /// The last message answers calls the transcript leaves open; it is not in the transcript.
+    pub answered: bool,
 }
 
 /// A message the user wrote, as opposed to tool results and compaction summaries.
@@ -590,7 +611,7 @@ pub fn prompts_of(messages: &[Message]) -> Vec<PromptRec> {
 }
 
 pub fn restore(entries: &[Entry]) -> Restored {
-    let mut r = Restored { minify: None, effort: None, cwd: None, model: None, mode: None, messages: Vec::new(), goal: None, frozen: None };
+    let mut r = Restored { minify: None, effort: None, cwd: None, model: None, mode: None, messages: Vec::new(), goal: None, frozen: None, answered: false };
     for e in &effective(entries) {
         match e {
             Entry::Meta { cwd, model, mode, minify, effort } => {
@@ -618,27 +639,45 @@ pub fn restore(entries: &[Entry]) -> Restored {
         g.status = crate::goal::GoalStatus::Paused;
         g.reason = "the session was closed while it ran".into();
     }
-    answer_dangling_calls(&mut r.messages);
+    r.answered = answer_dangling_calls(&mut r.messages);
     r
 }
 
-/// A turn cut off between its tool calls and their results (the app quit or crashed) leaves
-/// calls no message answers, and providers refuse the whole conversation after that. Answer
-/// each with an error, at the front of the next user message as the APIs require.
-fn answer_dangling_calls(messages: &mut Vec<Message>) {
+/// The calls of message `i` that the message after it has no result for.
+fn unanswered(messages: &[Message], i: usize) -> impl Iterator<Item = &patchbay_llm::ToolCall> {
+    let answered: Vec<&str> = messages
+        .get(i + 1)
+        .filter(|m| m.role == Role::User)
+        .map(|m| m.parts.iter().filter_map(|p| if let Part::ToolResult(r) = p { Some(r.call_id.as_str()) } else { None }).collect())
+        .unwrap_or_default();
+    messages[i].tool_calls().filter(move |c| messages[i].role == Role::Assistant && !answered.contains(&c.id.as_str()))
+}
+
+/// How many calls in the history have no result: a provider refuses a request that has any.
+pub fn open_calls(messages: &[Message]) -> usize {
+    (0..messages.len()).map(|i| unanswered(messages, i).count()).sum()
+}
+
+/// For a call whose result was never recorded. It may have run, wholly or in part.
+const INTERRUPTED: &str = "Interrupted: the turn was stopped before this call's result was recorded. The call may have run, in part or in full, so check what it did before you repeat it.";
+/// The same for a call an earlier version left open in the middle of a transcript. The words stay
+/// as they were first sent: signed thinking after it is bound to them.
+const INTERRUPTED_EARLIER: &str = "Interrupted: Patchbay stopped before this call finished.";
+
+/// A turn cut off between its tool calls and their results (it was stopped, or the app quit or
+/// crashed) leaves calls no message answers, and providers refuse the whole conversation after
+/// that. Answer each with an error, at the front of the next user message as the APIs require.
+/// Whether that took a new message at the end. Never call it while a turn runs: its open calls are
+/// still being worked on.
+fn answer_dangling_calls(messages: &mut Vec<Message>) -> bool {
+    drop_unfinished_searches(messages);
+    let open_end = messages.last().is_some_and(|m| m.role == Role::Assistant && m.tool_calls().next().is_some());
     let mut i = 0;
     while i < messages.len() {
         let missing: Vec<Part> = {
-            let answered: Vec<&str> = messages
-                .get(i + 1)
-                .filter(|m| m.role == Role::User)
-                .map(|m| m.parts.iter().filter_map(|p| if let Part::ToolResult(r) = p { Some(r.call_id.as_str()) } else { None }).collect())
-                .unwrap_or_default();
-            messages[i]
-                .tool_calls()
-                .filter(|c| messages[i].role == Role::Assistant && !answered.contains(&c.id.as_str()))
-                .map(|c| Part::ToolResult(patchbay_llm::ToolResult::text(c, "Interrupted: Patchbay stopped before this call finished.", true)))
-                .collect()
+            let earlier = messages.get(i + 1).is_some_and(|m| !m.parts.iter().any(|p| matches!(p, Part::ToolResult(_))));
+            let note = if earlier { INTERRUPTED_EARLIER } else { INTERRUPTED };
+            unanswered(messages, i).map(|c| Part::ToolResult(patchbay_llm::ToolResult::text(c, note, true))).collect()
         };
         if !missing.is_empty() {
             match messages.get_mut(i + 1).filter(|m| m.role == Role::User) {
@@ -650,6 +689,25 @@ fn answer_dangling_calls(messages: &mut Vec<Message>) {
             }
         }
         i += 1;
+    }
+    open_end
+}
+
+/// A search the provider runs itself and had paused, in a turn that then ended: its call has no
+/// result in the model's messages up to the next one of the user, and the API refuses half a pair.
+fn drop_unfinished_searches(messages: &mut [Message]) {
+    fn id<'a>(p: &'a Part, kind: &str, key: &str) -> Option<&'a str> {
+        match p {
+            Part::Reasoning { opaque: Some(v), .. } if v["type"] == kind => v[key].as_str(),
+            _ => None,
+        }
+    }
+    for reply in messages.chunk_by_mut(|a, b| a.role == Role::Assistant && b.role == Role::Assistant) {
+        let found: Vec<String> =
+            reply.iter().flat_map(|m| &m.parts).filter_map(|p| id(p, "web_search_tool_result", "tool_use_id").map(str::to_owned)).collect();
+        for m in reply {
+            m.parts.retain(|p| id(p, "server_tool_use", "id").is_none_or(|s| found.iter().any(|f| f == s)));
+        }
     }
 }
 
