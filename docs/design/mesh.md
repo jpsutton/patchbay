@@ -152,7 +152,9 @@ The message appears as an attributed prompt; a reply is a separate message back 
 session. Any admitted member can use the tool, consistent with the mesh's existing full-trust
 remote-control model. Identical retries from the same source within a short window are accepted as
 `duplicate` without waking the target again; per-session and per-pair send budgets bound loops
-(see agents.md).
+(see agents.md). A message to a session at its usage limit is held in the target host's own
+`held_messages` table, which is never synced, and delivered after the reset; the sending session can
+withdraw it until then with `code.held_cancel`.
 
 The terminal panel of a remote session opens its shell on the host (`term.open` and friends). The host keys it by requester, streams output back to that node only (`mesh://term`), and the requester queues keystrokes so they arrive in order.
 
