@@ -437,6 +437,64 @@ async fn a_guard_stop_before_any_tool_call_holds_the_message_again() {
     assert!(!log_text(&g.log).contains("SECRET"));
 }
 
+const CONTINUE_FAILED_NOTICE: &str = "The usage limit has reset, but Patchbay could not continue this session. Send a message to continue.";
+
+fn due_continue(n: &Node) -> String {
+    let mut p = prefs::load(&n.state.db);
+    p.usage_limit.auto_resume = true;
+    prefs::save(&n.state.db, &p).unwrap();
+    let target = session(n, "codex");
+    n.state
+        .code
+        .plan
+        .sessions
+        .schedule_resume(&target, now() - 600);
+    target
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_continue_leaves_one_notice_and_is_not_retried() {
+    let n = node("continue-refused");
+    let prompts = stand_ins(&n.state);
+    let target = due_continue(&n);
+    crate::scheduler::test_open_run(&n.state.db, &target);
+    settle(&n.state).await;
+    assert_eq!(notices(&n, &target), [CONTINUE_FAILED_NOTICE]);
+    assert!(asked(&prompts, &target).is_empty());
+
+    n.state.db.with_conn(|c| {
+        c.execute(
+            "UPDATE scheduled_runs SET state = 'done', ended_at = 1 WHERE session_id = ?1",
+            [&target],
+        )
+        .unwrap();
+    });
+    tick(&n.state, now() + 120).await;
+    tick(&n.state, now() + 180).await;
+    assert_eq!(notices(&n, &target), [CONTINUE_FAILED_NOTICE]);
+    assert!(asked(&prompts, &target).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_due_continue_waits_for_a_move_that_leaves_the_session_here() {
+    let n = node("continue-moving");
+    let prompts = stand_ins(&n.state);
+    let target = due_continue(&n);
+    n.state.code.set_moving(&target, true);
+    settle(&n.state).await;
+    let sessions = &n.state.code.plan.sessions;
+    assert!(sessions.resumes().contains_key(&target));
+    assert!(!n.state.code.is_running(&target));
+    assert!(asked(&prompts, &target).is_empty());
+
+    n.state.code.set_moving(&target, false);
+    settle(&n.state).await;
+    assert!(!sessions.resumes().contains_key(&target));
+    let got = asked(&prompts, &target);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].1.contains("continue where you left off"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_guard_stop_that_continues_by_itself_does_not_get_the_message_again() {
     let g = guarded("held-guard-continue", true, false).await;
@@ -458,6 +516,12 @@ async fn a_guard_stop_that_continues_by_itself_does_not_get_the_message_again() 
     settle(&g.n.state).await;
     assert_eq!(asked(&g.prompts, &g.target).last().unwrap().0, later);
     assert_eq!(asked(&g.prompts, &g.target).len(), 3, "one continue");
+
+    assert!(
+        !notices(&g.n, &g.target)
+            .iter()
+            .any(|notice| notice == CONTINUE_FAILED_NOTICE)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
