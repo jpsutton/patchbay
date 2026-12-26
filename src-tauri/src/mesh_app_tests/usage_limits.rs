@@ -476,18 +476,19 @@ async fn a_refused_continue_leaves_one_notice_and_is_not_retried() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_due_continue_waits_for_a_move_that_leaves_the_session_here() {
+async fn a_due_continue_waits_for_long_packaging() {
     let n = node("continue-moving");
     let prompts = stand_ins(&n.state);
     let target = due_continue(&n);
-    n.state.code.set_moving(&target, true);
+    let packaging = n.state.code.begin_packaging(&target).unwrap();
+    n.state.code.age_move(&target, Duration::from_secs(16 * 60));
     settle(&n.state).await;
     let sessions = &n.state.code.plan.sessions;
     assert!(sessions.resumes().contains_key(&target));
     assert!(!n.state.code.is_running(&target));
     assert!(asked(&prompts, &target).is_empty());
 
-    n.state.code.set_moving(&target, false);
+    drop(packaging);
     settle(&n.state).await;
     assert!(!sessions.resumes().contains_key(&target));
     let got = asked(&prompts, &target);
@@ -1026,10 +1027,10 @@ async fn a_release_asks_again_right_before_the_start() {
     usage_reset::release(&n.state, &id, now()).await;
     waits("mid-turn");
     n.state.code.set_busy(&target, false);
-    n.state.code.set_moving(&target, true);
+    let packaging = n.state.code.begin_packaging(&target).unwrap();
     usage_reset::release(&n.state, &id, now()).await;
     waits("moving");
-    n.state.code.set_moving(&target, false);
+    drop(packaging);
     let earlier = crate::chatgpt_fence::admission(&target).await;
     usage_reset::release(&n.state, &id, now()).await;
     waits("still taking an earlier message");
