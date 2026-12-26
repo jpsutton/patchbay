@@ -2983,6 +2983,10 @@ async fn run(
         // Ask Grok Build for `session_status` updates (context fill, session token totals).
         client_caps["_meta"]["x.ai/statusLine"] = json!(true);
     }
+    if extensions.parameterized_models {
+        // Without it Cursor lists one variant per model, so Fast can't be turned off.
+        client_caps["_meta"]["parameterizedModelPicker"] = json!(true);
+    }
     let init: acp::InitializeRequest = from_json(json!({
         "protocolVersion": 1,
         "clientCapabilities": client_caps,
@@ -3114,12 +3118,8 @@ async fn run(
     *config_ids.borrow_mut() = cfg.ids();
 
     // Agents that keep their own model list: reselect the model this session last used.
-    if let Some(want) = initial_model.filter(|m| {
-        cfg.models["currentModelId"].as_str() != Some(m.as_str())
-            && cfg.models["availableModels"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|x| x["modelId"].as_str() == Some(m.as_str())))
-    }) {
+    let parameterized = extensions.parameterized_models;
+    if let Some(want) = initial_model.as_deref().and_then(|saved| model_to_restore(&cfg.models, saved, parameterized)) {
         let result = wait_during_startup(set_model(&conn, &session_id, &cfg.ids(), &want), &mut child, &mut rx, &mut startup_commands).await;
         match result {
             StartupResult::Stopped => { end_commands(&mut rx, &mut startup_commands, "the agent stopped during startup"); close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?; return Ok(()); }
@@ -3130,6 +3130,13 @@ async fn run(
             StartupResult::Ready(Err(e)) => tracing::warn!("could not restore model {want}: {e:#}"),
         }
         *config_ids.borrow_mut() = cfg.ids();
+    }
+    if parameterized
+        && let Some(saved) = initial_model.as_deref()
+        && let current = cfg.models["currentModelId"].as_str().unwrap_or("unknown")
+        && current != saved
+    {
+        tracing::info!("saved model {saved}: the session uses {current}");
     }
 
     // Agents with approval policies of their own: start in the one that asks.
@@ -4587,6 +4594,21 @@ fn auth_message(e: &acp::Error, init: &Value, login_hint: &str, again: bool) -> 
     }
 }
 
+/// The offered model to reselect for a saved id, unless it is already current. Cursor's variants
+/// picker saved ids like `base[params]`, where the parameterized one offers `base`. The params are
+/// not carried over: that picker had one variant per model, so they were never the person's
+/// choice, and applying them could turn Fast back on after it was switched off.
+fn model_to_restore(models: &Value, saved: &str, parameterized: bool) -> Option<String> {
+    let offers = |id: &str| {
+        models["availableModels"].as_array().is_some_and(|a| a.iter().any(|x| x["modelId"].as_str() == Some(id)))
+    };
+    let want = match saved.split_once('[') {
+        Some((base, _)) if parameterized && !offers(saved) => base,
+        _ => saved,
+    };
+    (offers(want) && models["currentModelId"].as_str() != Some(want)).then(|| want.to_owned())
+}
+
 /// Select a model through the config option when the agent has one, else `session/set_model`.
 /// Returns the agent's full option list when it sent one back.
 async fn set_model(
@@ -5083,6 +5105,11 @@ pub(crate) mod tests {
     /// `--die-on-cancel` exits then.
     ///
     /// `--can-load` resumes a session instead of starting a new one.
+    ///
+    /// `--cursor-picker` offers models the way Cursor's CLI does: `base[params]` ids, or, to a
+    /// client that advertises `parameterizedModelPicker`, bare ids with their params as options.
+    /// The choice is kept in `cursor.json`, which every run in the folder shares. `--variants-only`
+    /// ignores the capability, as an older CLI does, and `--refuse-model` refuses every model.
     const FAKE_AGENT: &str = r#"
 import json, os, sys, threading
 if "--login" in sys.argv:
@@ -5131,6 +5158,25 @@ def finish(reason="end_turn"):
         send({"jsonrpc": "2.0", "id": i, "result": {"stopReason": reason}})
 def text_of(p):
     return " ".join(b.get("text", "") for b in p.get("prompt") or [] if b.get("type") == "text")
+cursor = "--cursor-picker" in sys.argv
+parameterized = False
+VARIANTS = {"composer-2.5": "composer-2.5[fast=true]", "grok-4.7": "grok-4.7[context=500k,effort=high,fast=true]"}
+PARAMS = {"composer-2.5": {"fast": ("true", "false")}, "grok-4.7": {"effort": ("high", "low")}}
+def saved_choice():
+    if os.path.exists("cursor.json"):
+        with open("cursor.json") as f:
+            return json.load(f)
+    return {"model": "composer-2.5", "fast": "true", "effort": "high"}
+def cursor_options():
+    s = saved_choice()
+    ids = {base: base if parameterized else v for base, v in VARIANTS.items()}
+    out = [{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": ids[s["model"]],
+            "options": [{"value": v, "name": v} for v in ids.values()]}]
+    if parameterized:
+        for key, values in PARAMS[s["model"]].items():
+            out.append({"id": key, "name": key, "category": "model_config", "type": "select", "currentValue": s[key],
+                        "options": [{"value": v, "name": v} for v in values]})
+    return out
 for line in sys.stdin:
     m = json.loads(line)
     if m.get("method") == "session/cancel":
@@ -5164,7 +5210,11 @@ for line in sys.stdin:
                 while True: time.sleep(60)
             import time
             while True: time.sleep(60)
-        subagents = (((p.get("clientCapabilities") or {}).get("_meta") or {}).get("subagents")) is True
+        caps_meta = (p.get("clientCapabilities") or {}).get("_meta") or {}
+        subagents = caps_meta.get("subagents") is True
+        parameterized = caps_meta.get("parameterizedModelPicker") is True and "--variants-only" not in sys.argv
+        with open("caps.json", "w") as f:
+            json.dump(caps_meta, f)
         methods = [{"id": "browser", "name": "Log in", "description": "Opens a browser"},
                    {"id": "api-key", "name": "API key", "_meta": {"api-key": {"provider": "x"}}}]
         if ((p.get("clientCapabilities") or {}).get("auth") or {}).get("terminal"):
@@ -5184,6 +5234,8 @@ for line in sys.stdin:
     elif meth == "session/new" or (meth == "session/load" and "--can-load" in sys.argv):
         if authed:
             r = {"sessionId": "s1"}
+            if cursor:
+                r["configOptions"] = cursor_options()
             if "--config-options" in sys.argv:
                 r["configOptions"] = [mode_opt("workspace-write" if codex else "bypassPermissions" if "--starts-loose" in sys.argv else "default")]
             if legacy or "--startup-set-model" in sys.argv or "--startup-set-mode" in sys.argv:
@@ -5195,6 +5247,19 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": i, "result": r})
         else:
             err(i, "Authentication required")
+    elif meth == "session/set_config_option" and cursor:
+        key, value = p["configId"], p["value"]
+        with open("received.txt", "a") as f:
+            f.write(key + "=" + value + "\n")
+        offered = [o["value"] for opt in cursor_options() if opt["id"] == key for o in opt["options"]]
+        if value not in offered or (key == "model" and "--refuse-model" in sys.argv):
+            send({"jsonrpc": "2.0", "id": i, "error": {"code": -32602, "message": "Invalid params"}})
+            continue
+        s = saved_choice()
+        s[key] = value.split("[")[0] if key == "model" else value
+        with open("cursor.json", "w") as f:
+            json.dump(s, f)
+        send({"jsonrpc": "2.0", "id": i, "result": {"configOptions": cursor_options()}})
     elif meth == "session/set_config_option" and loosened and "--ignore-put-back" in sys.argv:
         pass
     elif meth == "session/set_config_option" and loosened and "--deny-put-back" in sys.argv:
@@ -5659,6 +5724,132 @@ for line in sys.stdin:
         join_within(thread);
     }
 
+    /// A Cursor session against the fake picker: its `SessionReady` model and options, and what
+    /// it was asked to set. `seed` is Cursor's own saved choice before the start.
+    fn cursor_start(
+        dir: &std::path::Path,
+        flags: &[&str],
+        seed: Option<Value>,
+        parameterized_models: bool,
+    ) -> (String, Value, String, Fake) {
+        std::fs::create_dir_all(dir).unwrap();
+        if let Some(seed) = seed {
+            std::fs::write(dir.join("cursor.json"), seed.to_string()).unwrap();
+        }
+        let flags: Vec<&str> = ["--cursor-picker", "--no-methods"].into_iter().chain(flags.iter().copied()).collect();
+        let ext = crate::code::agents::Extensions { parameterized_models, ..Default::default() };
+        let fake = spawn_fake_agent_ext(dir, &flags, "", ext).expect("Python is required for the fake ACP child test");
+        let ready = |e: &CodeEvent| match e {
+            CodeEvent::SessionReady { models, config_options, .. } => {
+                Some((models["currentModelId"].as_str().unwrap_or_default().to_owned(), config_options.clone()))
+            }
+            _ => None,
+        };
+        wait_for(&fake.0, "the session", |evs| evs.iter().any(|e| ready(e).is_some()));
+        let (model, options) = fake.0.lock().unwrap().iter().find_map(ready).unwrap();
+        let received = std::fs::read_to_string(dir.join("received.txt")).unwrap_or_default();
+        (model, options, received, fake)
+    }
+
+    fn option_value<'a>(options: &'a Value, id: &str) -> Option<&'a str> {
+        options.as_array()?.iter().find(|o| o["id"] == id)?["currentValue"].as_str()
+    }
+
+    fn stop_fake((_, tx, thread): Fake) {
+        tx.send(AgentCmd::Shutdown).unwrap();
+        join_within(thread);
+    }
+
+    #[test]
+    fn the_parameterized_picker_is_advertised_only_when_the_agent_asks_for_it() {
+        for on in [true, false] {
+            let dir = crate::test_support::TestDir::new("pb", "acp-picker-cap");
+            let (.., fake) = cursor_start(&dir, &[], None, on);
+            let caps: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("caps.json")).unwrap()).unwrap();
+            assert_eq!(caps.get("parameterizedModelPicker") == Some(&json!(true)), on, "{caps}");
+            stop_fake(fake);
+        }
+    }
+
+    #[test]
+    fn a_model_switch_replaces_the_option_rows() {
+        let dir = crate::test_support::TestDir::new("pb", "acp-picker-switch");
+        let (_, options, _, fake) = cursor_start(&dir, &[], None, true);
+        assert_eq!((option_value(&options, "fast"), option_value(&options, "effort")), (Some("true"), None));
+        let (reply, done) = oneshot::channel();
+        fake.1.send(AgentCmd::SetModel { model_id: "grok-4.7".into(), exclusive: false, reply }).unwrap();
+        done.blocking_recv().unwrap().unwrap();
+        wait_for(&fake.0, "the new rows", |evs| {
+            evs.iter().any(|e| {
+                matches!(e, CodeEvent::Config { config_options, .. }
+                    if option_value(config_options, "fast").is_none() && option_value(config_options, "effort") == Some("high"))
+            })
+        });
+        stop_fake(fake);
+    }
+
+    #[test]
+    fn fast_switched_off_stays_off_on_resume() {
+        let dir = crate::test_support::TestDir::new("pb", "acp-picker-resume");
+        let (.., fake) = cursor_start(&dir, &["--can-load"], None, true);
+        let (reply, done) = oneshot::channel();
+        fake.1.send(AgentCmd::SetConfigOption { config_id: "fast".into(), value: "false".into(), reply }).unwrap();
+        done.blocking_recv().unwrap().unwrap();
+        stop_fake(fake);
+        // The saved id is the variants picker's, from before the switch.
+        let flags = ["--can-load", "--initial-model=composer-2.5[fast=true]"];
+        let (model, options, received, fake) = cursor_start(&dir, &flags, None, true);
+        assert_eq!((model.as_str(), option_value(&options, "fast")), ("composer-2.5", Some("false")));
+        assert_eq!(received, "fast=false\n", "resume set nothing");
+        stop_fake(fake);
+    }
+
+    /// Ids saved by the variants picker restore their model, on a new session and a resumed one.
+    /// Their params are dropped: the options stay as Cursor has them.
+    #[test]
+    fn an_old_variant_id_restores_its_model_and_leaves_the_options() {
+        for resume in [&[][..], &["--can-load"][..]] {
+            for (saved, other, base, row, kept) in [
+                ("composer-2.5[fast=true]", "grok-4.7", "composer-2.5", "fast", "false"),
+                ("grok-4.7[context=500k,effort=high,fast=true]", "composer-2.5", "grok-4.7", "effort", "low"),
+            ] {
+                let dir = crate::test_support::TestDir::new("pb", "acp-picker-old-id");
+                let saved = format!("--initial-model={saved}");
+                let flags: Vec<&str> = resume.iter().copied().chain([saved.as_str()]).collect();
+                let seed = json!({ "model": other, "fast": "false", "effort": "low" });
+                let (model, options, received, fake) = cursor_start(&dir, &flags, Some(seed), true);
+                assert_eq!((model.as_str(), option_value(&options, row)), (base, Some(kept)));
+                assert_eq!(received, format!("model={base}\n"), "only the model was set");
+                stop_fake(fake);
+            }
+        }
+    }
+
+    #[test]
+    fn an_exact_variant_id_still_wins_on_a_cli_without_the_picker() {
+        let dir = crate::test_support::TestDir::new("pb", "acp-picker-exact");
+        let flags = ["--variants-only", "--initial-model=composer-2.5[fast=true]"];
+        let seed = json!({ "model": "grok-4.7", "fast": "true", "effort": "high" });
+        let (model, _, received, fake) = cursor_start(&dir, &flags, Some(seed), true);
+        assert_eq!(model, "composer-2.5[fast=true]");
+        assert_eq!(received, "model=composer-2.5[fast=true]\n");
+        stop_fake(fake);
+    }
+
+    #[test]
+    fn a_saved_model_that_cant_be_restored_leaves_the_session_on_the_agents_model() {
+        // Not offered in any spelling, then offered but refused.
+        for (flags, asked) in [
+            (&["--initial-model=gone-1[fast=true]"][..], ""),
+            (&["--refuse-model", "--initial-model=grok-4.7[effort=high]"][..], "model=grok-4.7\n"),
+        ] {
+            let dir = crate::test_support::TestDir::new("pb", "acp-picker-gone");
+            let (model, _, received, fake) = cursor_start(&dir, flags, None, true);
+            assert_eq!((model.as_str(), received.as_str()), ("composer-2.5", asked));
+            stop_fake(fake);
+        }
+    }
+
     fn spawn_fake_agent_run(
         dir: &std::path::Path,
         flags: &[&str],
@@ -5690,7 +5881,10 @@ for line in sys.stdin:
                 env_remove: Vec::new(),
                 ext,
                 session_meta: json!({}),
-                initial_model: flags.contains(&"--startup-set-model").then(|| "m2".to_owned()),
+                initial_model: flags
+                    .iter()
+                    .find_map(|f| f.strip_prefix("--initial-model=").map(str::to_owned))
+                    .or_else(|| flags.contains(&"--startup-set-model").then(|| "m2".to_owned())),
                 login_hint,
                 approvals,
                 native: None,

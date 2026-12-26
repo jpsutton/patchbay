@@ -225,6 +225,21 @@ pub struct Extensions {
     /// `patchbay/background_tools`, which a forced send asks for first. Patchbay's own agent only.
     #[serde(skip)]
     pub background_tools: bool,
+    /// Cursor's parameterized model picker: bare model ids, with Fast, effort and the like as
+    /// config options of their own.
+    #[serde(skip)]
+    pub parameterized_models: bool,
+}
+
+impl Extensions {
+    /// For the agents launched from their own CLI.
+    fn for_cli(kind: AgentKind) -> Self {
+        Self {
+            force_steers: kind == AgentKind::ClaudeCode,
+            parameterized_models: kind == AgentKind::Cursor,
+            ..Self::default()
+        }
+    }
 }
 
 /// What makes an agent ask Patchbay before acting, so the session's approval mode decides
@@ -1842,10 +1857,7 @@ pub fn prepare(db: &std::sync::Arc<Db>, data_dir: &Path, session: &CodeSession) 
         args: resolved.args,
         env,
         env_remove,
-        ext: Extensions {
-            force_steers: kind == AgentKind::ClaudeCode,
-            ..Extensions::default()
-        },
+        ext: Extensions::for_cli(kind),
         session_meta,
         initial_model: session.agent_model.clone(),
         login_hint: kind.login_hint(),
@@ -1989,7 +2001,7 @@ fn prepare_grok(
         args,
         env,
         env_remove,
-        ext: Extensions { status_line: true, rewind: true, fork: false, patchbay_models: true, interject: true, steering: false, force_send: false, cancel_tool: false, force_steers: false, background_tools: false },
+        ext: Extensions { status_line: true, rewind: true, fork: false, patchbay_models: true, interject: true, steering: false, force_send: false, cancel_tool: false, force_steers: false, background_tools: false, parameterized_models: false },
         session_meta,
         initial_model: None,
         login_hint: "",
@@ -2006,6 +2018,13 @@ pub(crate) mod tests {
 
     /// pb-20261224-27: listing agents in a test names an installed CLI but never starts it, not even for
     /// `--version`. `git` stands in for one: it is installed, is no fixture, and would print a version.
+    #[test]
+    fn only_cursor_gets_the_parameterized_model_picker() {
+        for kind in AgentKind::ALL {
+            assert_eq!(Extensions::for_cli(kind).parameterized_models, kind == AgentKind::Cursor, "{}", kind.id());
+        }
+    }
+
     #[test]
     fn a_test_never_starts_an_installed_agent_to_ask_its_version() {
         let git = which("git").expect("git is installed").to_string_lossy().into_owned();
