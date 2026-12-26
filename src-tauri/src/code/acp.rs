@@ -5160,21 +5160,32 @@ def text_of(p):
     return " ".join(b.get("text", "") for b in p.get("prompt") or [] if b.get("type") == "text")
 cursor = "--cursor-picker" in sys.argv
 parameterized = False
-VARIANTS = {"composer-2.5": "composer-2.5[fast=true]", "grok-4.7": "grok-4.7[context=500k,effort=high,fast=true]"}
-PARAMS = {"composer-2.5": {"fast": ("true", "false")}, "grok-4.7": {"effort": ("high", "low")}}
+VARIANTS = {"composer-2.5": "composer-2.5[fast=true]",
+            "grok-4.7": "grok-4.7[context=256k,reasoning_effort=high,fast=true]",
+            "auto-smart": "auto-smart[optimize_for=balanced]"}
+FAST = ("fast", "model_config", ("false", "true"))
+PARAMS = {"composer-2.5": [FAST],
+          "grok-4.7": [("context", "model_config", ("256k", "500k")),
+                       ("reasoning_effort", "thought_level", ("low", "medium", "high", "xhigh")), FAST],
+          "auto-smart": [("optimize_for", "model_config", ("intelligence", "balanced", "cost"))]}
+DEFAULTS = {"composer-2.5": {"fast": "true"},
+            "grok-4.7": {"context": "256k", "reasoning_effort": "high", "fast": "true"},
+            "auto-smart": {"optimize_for": "balanced"}}
 def saved_choice():
     if os.path.exists("cursor.json"):
         with open("cursor.json") as f:
             return json.load(f)
-    return {"model": "composer-2.5", "fast": "true", "effort": "high"}
+    return {"model": "composer-2.5"}
 def cursor_options():
     s = saved_choice()
+    model = s["model"]
     ids = {base: base if parameterized else v for base, v in VARIANTS.items()}
-    out = [{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": ids[s["model"]],
+    out = [{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": ids[model],
             "options": [{"value": v, "name": v} for v in ids.values()]}]
     if parameterized:
-        for key, values in PARAMS[s["model"]].items():
-            out.append({"id": key, "name": key, "category": "model_config", "type": "select", "currentValue": s[key],
+        kept = {**DEFAULTS[model], **s.get(model, {})}
+        for key, category, values in PARAMS[model]:
+            out.append({"id": key, "name": key, "category": category, "type": "select", "currentValue": kept[key],
                         "options": [{"value": v, "name": v} for v in values]})
     return out
 for line in sys.stdin:
@@ -5256,7 +5267,10 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": i, "error": {"code": -32602, "message": "Invalid params"}})
             continue
         s = saved_choice()
-        s[key] = value.split("[")[0] if key == "model" else value
+        if key == "model":
+            s["model"] = value.split("[")[0]
+        else:
+            s.setdefault(s["model"], {})[key] = value
         with open("cursor.json", "w") as f:
             json.dump(s, f)
         send({"jsonrpc": "2.0", "id": i, "result": {"configOptions": cursor_options()}})
@@ -5771,37 +5785,59 @@ for line in sys.stdin:
         }
     }
 
+    fn option_ids(options: &Value) -> Vec<&str> {
+        options.as_array().into_iter().flatten().filter_map(|o| o["id"].as_str()).filter(|id| *id != "model").collect()
+    }
+
     #[test]
     fn a_model_switch_replaces_the_option_rows() {
         let dir = crate::test_support::TestDir::new("pb", "acp-picker-switch");
         let (_, options, _, fake) = cursor_start(&dir, &[], None, true);
-        assert_eq!((option_value(&options, "fast"), option_value(&options, "effort")), (Some("true"), None));
-        let (reply, done) = oneshot::channel();
-        fake.1.send(AgentCmd::SetModel { model_id: "grok-4.7".into(), exclusive: false, reply }).unwrap();
-        done.blocking_recv().unwrap().unwrap();
-        wait_for(&fake.0, "the new rows", |evs| {
-            evs.iter().any(|e| {
-                matches!(e, CodeEvent::Config { config_options, .. }
-                    if option_value(config_options, "fast").is_none() && option_value(config_options, "effort") == Some("high"))
-            })
-        });
+        assert_eq!(option_ids(&options), ["fast"]);
+        for (model, rows) in [("auto-smart", &["optimize_for"][..]), ("grok-4.7", &["context", "reasoning_effort", "fast"])] {
+            let (reply, done) = oneshot::channel();
+            fake.1.send(AgentCmd::SetModel { model_id: model.into(), exclusive: false, reply }).unwrap();
+            done.blocking_recv().unwrap().unwrap();
+            wait_for(&fake.0, "the new rows", |evs| {
+                evs.iter().any(|e| matches!(e, CodeEvent::Config { config_options, .. } if option_ids(config_options) == rows))
+            });
+        }
         stop_fake(fake);
     }
 
+    /// Every option the agent returns for a model can be changed, and is still so on resume.
     #[test]
-    fn fast_switched_off_stays_off_on_resume() {
-        let dir = crate::test_support::TestDir::new("pb", "acp-picker-resume");
-        let (.., fake) = cursor_start(&dir, &["--can-load"], None, true);
-        let (reply, done) = oneshot::channel();
-        fake.1.send(AgentCmd::SetConfigOption { config_id: "fast".into(), value: "false".into(), reply }).unwrap();
-        done.blocking_recv().unwrap().unwrap();
-        stop_fake(fake);
-        // The saved id is the variants picker's, from before the switch.
-        let flags = ["--can-load", "--initial-model=composer-2.5[fast=true]"];
-        let (model, options, received, fake) = cursor_start(&dir, &flags, None, true);
-        assert_eq!((model.as_str(), option_value(&options, "fast")), ("composer-2.5", Some("false")));
-        assert_eq!(received, "fast=false\n", "resume set nothing");
-        stop_fake(fake);
+    fn a_changed_option_is_kept_on_resume() {
+        for (model, old_id, changes) in [
+            ("composer-2.5", "composer-2.5[fast=true]", &[("fast", "false")][..]),
+            (
+                "grok-4.7",
+                "grok-4.7[context=256k,reasoning_effort=high,fast=true]",
+                &[("context", "500k"), ("reasoning_effort", "low"), ("fast", "false")],
+            ),
+            ("auto-smart", "auto-smart[optimize_for=balanced]", &[("optimize_for", "cost")]),
+        ] {
+            let dir = crate::test_support::TestDir::new("pb", "acp-picker-resume");
+            let (_, options, _, fake) = cursor_start(&dir, &["--can-load"], Some(json!({ "model": model })), true);
+            assert_eq!(option_ids(&options), changes.iter().map(|c| c.0).collect::<Vec<_>>());
+            let mut sent = String::new();
+            for (id, value) in changes {
+                let (reply, done) = oneshot::channel();
+                fake.1.send(AgentCmd::SetConfigOption { config_id: (*id).into(), value: (*value).into(), reply }).unwrap();
+                done.blocking_recv().unwrap().unwrap();
+                sent += &format!("{id}={value}\n");
+            }
+            stop_fake(fake);
+            // The saved id is the variants picker's, from before the switch.
+            let initial = format!("--initial-model={old_id}");
+            let (current, options, received, fake) = cursor_start(&dir, &["--can-load", &initial], None, true);
+            assert_eq!(current, model);
+            for (id, value) in changes {
+                assert_eq!(option_value(&options, id), Some(*value), "{model} {id}");
+            }
+            assert_eq!(received, sent, "resume set nothing");
+            stop_fake(fake);
+        }
     }
 
     /// Ids saved by the variants picker restore their model, on a new session and a resumed one.
@@ -5811,12 +5847,14 @@ for line in sys.stdin:
         for resume in [&[][..], &["--can-load"][..]] {
             for (saved, other, base, row, kept) in [
                 ("composer-2.5[fast=true]", "grok-4.7", "composer-2.5", "fast", "false"),
-                ("grok-4.7[context=500k,effort=high,fast=true]", "composer-2.5", "grok-4.7", "effort", "low"),
+                ("grok-4.7[context=256k,reasoning_effort=high,fast=true]", "composer-2.5", "grok-4.7", "reasoning_effort", "low"),
+                ("auto-smart[optimize_for=balanced]", "composer-2.5", "auto-smart", "optimize_for", "cost"),
             ] {
                 let dir = crate::test_support::TestDir::new("pb", "acp-picker-old-id");
                 let saved = format!("--initial-model={saved}");
                 let flags: Vec<&str> = resume.iter().copied().chain([saved.as_str()]).collect();
-                let seed = json!({ "model": other, "fast": "false", "effort": "low" });
+                let mut seed = json!({ "model": other });
+                seed[base] = json!({ row: kept });
                 let (model, options, received, fake) = cursor_start(&dir, &flags, Some(seed), true);
                 assert_eq!((model.as_str(), option_value(&options, row)), (base, Some(kept)));
                 assert_eq!(received, format!("model={base}\n"), "only the model was set");
@@ -5829,7 +5867,7 @@ for line in sys.stdin:
     fn an_exact_variant_id_still_wins_on_a_cli_without_the_picker() {
         let dir = crate::test_support::TestDir::new("pb", "acp-picker-exact");
         let flags = ["--variants-only", "--initial-model=composer-2.5[fast=true]"];
-        let seed = json!({ "model": "grok-4.7", "fast": "true", "effort": "high" });
+        let seed = json!({ "model": "grok-4.7" });
         let (model, _, received, fake) = cursor_start(&dir, &flags, Some(seed), true);
         assert_eq!(model, "composer-2.5[fast=true]");
         assert_eq!(received, "model=composer-2.5[fast=true]\n");
