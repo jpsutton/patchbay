@@ -223,15 +223,42 @@ await act(async () => root.render(createElement(App)));
 await act(async () => { await state().refreshCatalog(); });
 
 const keyInput = () => body.querySelector('input[type="password"]');
-const returnDuringSave = async () => {
+const urlInput = () => body.querySelector('input[placeholder="https://api.example.com/v1"]');
+/** Edit the provider as `edit` says, start a save that waits, leave (discarding) and come back before the reply. */
+const returnDuringSave = async (edit = () => type(nameInput(), "  Renamed  ")) => {
   await choose("One");
-  await type(nameInput(), "  Renamed  ");
+  await edit();
   const save = hold("saveProvider");
   await click(button("Save provider"));
   await click(button("General"));
   await answer(true);
   await choose("One");
   return save;
+};
+/** What "Save provider" sends for provider one. */
+const savedInput = (name, baseUrl, apiKey = undefined) => ({
+  id: "p1", name, kind: "openai_chat", baseUrl, authMode: "api_key",
+  claudeConfigDir: undefined, grokHome: undefined, geminiHome: undefined, anthropicConfigDir: undefined, anthropicProfile: undefined,
+  apiKey,
+});
+/**
+ * Edit as `before` says and save, leave, come back before the reply and edit as `edit` says. Once the
+ * reply has come: what the next save sends, and what the form showed before it.
+ */
+const saveAfterReturning = async (edit, before = () => type(nameInput(), "  Renamed  ")) => {
+  const save = await returnDuringSave(before);
+  await edit();
+  const sent = [];
+  const backend = t.saveProvider;
+  t.saveProvider = (input) => (sent.push(input), backend(input));
+  try {
+    await save.finish();
+    const shown = [nameInput().value, urlInput().value, keyInput().value, unsaved()];
+    await click(button("Save provider"));
+    return { sent, shown };
+  } finally {
+    t.saveProvider = backend;
+  }
 };
 
 const regressions = {
@@ -272,6 +299,25 @@ const regressions = {
       "a late model appears in the sidebar without opening",
     );
   },
+  async lateModelWithDraft() {
+    await choose("One");
+    const manual = body.querySelector('input[placeholder^="or type a model id"]');
+    const added = Promise.withResolvers();
+    t.beforeSaveModel = () => added.promise;
+    await type(manual, "late-model");
+    await act(async () => manual.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    await choose("Two");
+    await type(nameInput(), "Two draft");
+    const asks = t.confirms.length;
+    await act(async () => added.resolve());
+    t.beforeSaveModel = null;
+    assert.deepEqual(
+      [title(), nameInput().value, unsaved(), state().settingsDirty, t.confirms.length, state().confirm],
+      ["Two", "Two draft", 1, true, asks, null],
+      "a late model reply on another page that has a draft asks nothing, and leaves the page and the draft",
+    );
+    assert.ok(body.querySelector('aside button[title="late-model"]'), "the late model is in the sidebar");
+  },
   async returnClean() {
     const save = await returnDuringSave();
     await save.finish();
@@ -286,6 +332,39 @@ const regressions = {
     assert.equal(unsaved(), 1, "the old stored name is now an unsaved edit");
     await type(nameInput(), "Renamed");
     assert.deepEqual([unsaved(), state().settingsDirty], [0, false], "the draft is compared with the newly stored name");
+  },
+  async returnEditedUrl() {
+    const { sent, shown } = await saveAfterReturning(() => type(urlInput(), "https://edited/v1"));
+    assert.deepEqual(sent, [savedInput("Renamed", "https://edited/v1")], "the next save sends the saved name, not the old one");
+    assert.deepEqual(shown, ["Renamed", "https://edited/v1", "", 1], "the name takes its saved value; only the edited URL is unsaved");
+  },
+  async returnEditedName() {
+    const { sent, shown } = await saveAfterReturning(
+      () => type(nameInput(), "Draft"),
+      async () => {
+        await type(nameInput(), "  Renamed  ");
+        await type(urlInput(), "https://renamed/v1");
+      },
+    );
+    assert.deepEqual(sent, [savedInput("Draft", "https://renamed/v1")], "the next save sends the edit, and the other field as stored");
+    assert.deepEqual(shown, ["Draft", "https://renamed/v1", "", 1], "the URL takes its saved value; only the edited name is unsaved");
+  },
+  async returnWithKey() {
+    const { sent, shown } = await saveAfterReturning(() => type(keyInput(), "typed-key"));
+    assert.deepEqual(sent, [savedInput("Renamed", "https://one/v1", "typed-key")], "the next save sends the saved name with the typed key");
+    assert.deepEqual(shown, ["Renamed", "https://one/v1", "typed-key", 1], "the typed key stays, and is the one unsaved change");
+  },
+  async changedElsewhereAfterSave() {
+    await choose("One");
+    await type(nameInput(), "Renamed");
+    // The save works, but the refresh that follows it never answers.
+    t.beforeRefreshCatalog = () => new Promise(() => {});
+    await click(button("Save provider"));
+    t.beforeRefreshCatalog = null;
+    assert.deepEqual([nameInput().value, unsaved()], ["Renamed", 0], "the save is shown before the refresh");
+    t.providers = t.providers.map((p) => (p.id === "p1" ? { ...p, name: "Elsewhere" } : p));
+    await act(async () => { await state().refreshCatalog(); });
+    assert.deepEqual([nameInput().value, unsaved()], ["Elsewhere", 0], "a saved field takes the newer stored value");
   },
   async lateProvider() {
     await click(button("+ Add provider"));
