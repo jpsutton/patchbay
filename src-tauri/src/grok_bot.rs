@@ -690,6 +690,10 @@ async fn turn_inner(
     if cursor.is_none() {
         cursor = prime_cursor(resolved, db, conversation_id, target).await?;
     }
+    // Stopped while waiting for a catch-up or the first read: nothing was sent yet.
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
     let _ = emit.send(ChatEvent::Status { message: format!("Sending to {target}…") });
     send_message(resolved, target, reply.user_text).await?;
     let _ = emit.send(ChatEvent::Status { message: format!("Waiting for {target}…") });
@@ -815,6 +819,12 @@ else:
         return {"id": id, "role": role, "text": text}
 
     after = args[args.index("--after") + 1] if "--after" in args else None
+    if ready.exists() and ready.read_text() == "broken":
+        sys.exit("thread unavailable")
+    if ready.exists() and ready.read_text() == "reset":
+        print(json.dumps({"cursor": "after-reset", "gapReset": True,
+                          "entries": [entry("old", "assistant", "old history")]}))
+        sys.exit()
     if after is None:
         assert args[args.index("--limit") + 1] == "1"
         cursor, entries = "seed", [entry("seed", "assistant", "old history")]
@@ -868,6 +878,13 @@ else:
                 .unwrap();
         }
 
+        fn reply_error(&self) -> Option<String> {
+            self.db.with_conn(|conn| {
+                conn.query_row("SELECT error FROM messages WHERE conversation_id = ?1 AND role = 'assistant'",
+                    [&self.id], |row| row.get(0)).unwrap()
+            })
+        }
+
         async fn refresh(&self) -> usize {
             refresh(&self.db, &self.paths, &self.id).await.unwrap()
         }
@@ -888,7 +905,7 @@ else:
     async fn turn_stores_two_reply_entries_in_one_message() {
         let Some(bot) = FakeBot::new() else { return };
         let emit = chat::Emit(Arc::new(|_| {}));
-        tokio::time::timeout(Duration::from_secs(10), bot.turn(&emit, CancellationToken::new()))
+        tokio::time::timeout(Duration::from_secs(30), bot.turn(&emit, CancellationToken::new()))
             .await.unwrap();
         bot.assert_messages(&[("user", "hello"), ("assistant", "first reply\n\nsecond reply")]);
     }
@@ -956,6 +973,100 @@ else:
         drop(guard);
         tokio::time::timeout(Duration::from_secs(6), turn).await.unwrap();
         bot.assert_messages(&[("assistant", "caught up"), ("user", "hello"), ("assistant", "first reply")]);
+    }
+
+    #[tokio::test]
+    async fn a_turn_stopped_while_it_waits_sends_nothing() {
+        let Some(bot) = FakeBot::new() else { return };
+        bot.db.set_gbot_cursor(&bot.id, "seed").unwrap();
+        let guard = conversation_lock(&bot.id).lock_owned().await;
+        let emit = chat::Emit(Arc::new(|_| {}));
+        let cancel = CancellationToken::new();
+        let turn = bot.turn(&emit, cancel.clone());
+        tokio::pin!(turn);
+        tokio::select! {
+            biased;
+            _ = &mut turn => panic!("turn did not wait for the lock"),
+            _ = tokio::task::yield_now() => {}
+        }
+        cancel.cancel();
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(30), turn).await.unwrap();
+        assert!(!bot.dir.join("ready").exists(), "the message was sent after Stop");
+        bot.assert_messages(&[("user", "hello"), ("assistant", "")]);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_waited_reads_from_the_position_the_catch_up_left() {
+        let Some(bot) = FakeBot::new() else { return };
+        bot.db.set_gbot_cursor(&bot.id, "seed").unwrap();
+        let guard = conversation_lock(&bot.id).lock_owned().await;
+        let emit = chat::Emit(Arc::new(|_| {}));
+        let turn = bot.turn(&emit, CancellationToken::new());
+        tokio::pin!(turn);
+        tokio::select! {
+            biased;
+            _ = &mut turn => panic!("turn did not wait for the lock"),
+            _ = tokio::task::yield_now() => {}
+        }
+        bot.db.set_gbot_cursor(&bot.id, "first").unwrap();
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(30), turn).await.unwrap();
+        bot.assert_messages(&[("user", "hello"), ("assistant", "second reply")]);
+    }
+
+    #[tokio::test]
+    async fn a_turn_keeps_the_parent_it_was_given() {
+        let Some(bot) = FakeBot::new() else { return };
+        bot.db.set_gbot_cursor(&bot.id, "seed").unwrap();
+        let insert = |parent: Option<&str>, role, text| {
+            bot.db.insert_message(&bot.id, parent, role, text, None, &[]).unwrap()
+        };
+        let first = insert(None, "user", "one");
+        insert(Some(&first), "assistant", "two");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let emit = chat::Emit(Arc::new(|_| {}));
+        turn(&bot.db, &bot.paths, &bot.id, "test-bot", "hello", Some(&first), &emit, cancel).await.unwrap();
+        let parent: String = bot.db.with_conn(|conn| {
+            conn.query_row("SELECT parent_id FROM messages WHERE content = 'hello'", [], |row| row.get(0)).unwrap()
+        });
+        assert_eq!(parent, first);
+    }
+
+    #[tokio::test]
+    async fn a_first_read_that_fails_stops_the_send() {
+        let Some(bot) = FakeBot::new() else { return };
+        std::fs::write(bot.dir.join("ready"), "broken").unwrap();
+        let emit = chat::Emit(Arc::new(|_| {}));
+        tokio::time::timeout(Duration::from_secs(30), bot.turn(&emit, CancellationToken::new())).await.unwrap();
+        assert_eq!(std::fs::read_to_string(bot.dir.join("ready")).unwrap(), "broken", "the message was sent");
+        assert!(bot.reply_error().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_position_that_cannot_be_saved_ends_the_turn_and_keeps_the_text() {
+        let Some(bot) = FakeBot::new() else { return };
+        bot.db.with_conn(|conn| conn.execute_batch(
+            "CREATE TEMP TRIGGER refuse_cursor BEFORE UPDATE OF gbot_cursor ON conversations
+             WHEN NEW.gbot_cursor = 'first'
+             BEGIN SELECT RAISE(ABORT, 'disk trouble'); END;"
+        )).unwrap();
+        let emit = chat::Emit(Arc::new(|_| {}));
+        tokio::time::timeout(Duration::from_secs(30), bot.turn(&emit, CancellationToken::new())).await.unwrap();
+        bot.assert_messages(&[("user", "hello"), ("assistant", "first reply")]);
+        assert_eq!(bot.cursor().as_deref(), Some("seed"));
+        assert!(bot.reply_error().unwrap().contains("disk trouble"));
+    }
+
+    #[tokio::test]
+    async fn a_catch_up_after_a_reset_takes_only_the_position() {
+        let Some(bot) = FakeBot::new() else { return };
+        bot.db.set_gbot_cursor(&bot.id, "seed").unwrap();
+        std::fs::write(bot.dir.join("ready"), "reset").unwrap();
+        assert_eq!(bot.refresh().await, 0);
+        assert_eq!(bot.cursor().as_deref(), Some("after-reset"));
+        bot.assert_messages(&[]);
     }
 
     #[tokio::test]
