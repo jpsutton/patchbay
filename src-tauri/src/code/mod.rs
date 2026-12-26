@@ -27,6 +27,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use tokio::sync::{mpsc, oneshot};
@@ -100,6 +101,54 @@ pub enum Answerer {
     Mesh,
 }
 
+const MOVE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+enum MovePhase {
+    Packaging(Arc<()>),
+    Packaged(String),
+}
+
+struct MoveMark {
+    phase: MovePhase,
+    deadline: Instant,
+}
+
+impl MoveMark {
+    fn is_live(&self) -> bool {
+        matches!(self.phase, MovePhase::Packaging(_)) || self.deadline > Instant::now()
+    }
+}
+
+/// Keeps the source fenced until packaging returns, including early returns and cancellation.
+pub(crate) struct Packaging<'a> {
+    manager: &'a CodeManager,
+    id: &'a str,
+    owner: Arc<()>,
+}
+
+impl Packaging<'_> {
+    fn owns(&self, mark: &MoveMark) -> bool {
+        matches!(&mark.phase, MovePhase::Packaging(owner) if Arc::ptr_eq(owner, &self.owner))
+    }
+
+    pub(crate) fn succeeded(self, token: String) {
+        let mut moving = self.manager.moving.lock().unwrap();
+        if let Some(mark) = moving.get_mut(self.id).filter(|mark| self.owns(mark)) {
+            mark.phase = MovePhase::Packaged(token);
+            mark.deadline = Instant::now() + MOVE_TIMEOUT;
+        }
+    }
+}
+
+impl Drop for Packaging<'_> {
+    fn drop(&mut self) {
+        let mut moving = self.manager.moving.lock().unwrap();
+        if moving.get(self.id).is_some_and(|mark| self.owns(mark)) {
+            moving.remove(self.id);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct CodeManager {
     agents: Mutex<HashMap<String, Agent>>,
@@ -112,7 +161,7 @@ pub struct CodeManager {
     /// The last turn's outcome per session (`None` when no turn ended since the manager started).
     turn_ends: Mutex<HashMap<String, TurnEnd>>,
     /// Sessions being handed to another node: no restarts until the handover settles.
-    moving: Mutex<HashMap<String, std::time::Instant>>,
+    moving: Mutex<HashMap<String, MoveMark>>,
     /// One lock per session whose model was ever switched (`switch_lock`).
     switching: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The newest agent started for each session. An agent stopped while still starting keeps
@@ -281,13 +330,45 @@ impl CodeManager {
                 || self.pending.lock().unwrap().values().any(|p| p.session_id == code_session_id))
     }
 
-    pub fn set_moving(&self, code_session_id: &str, moving: bool) {
-        let mut m = self.moving.lock().unwrap();
-        if moving {
-            m.insert(code_session_id.to_owned(), std::time::Instant::now());
-        } else {
-            m.remove(code_session_id);
+    /// `None` while this session is already being packed for a move.
+    pub(crate) fn begin_packaging<'a>(&'a self, id: &'a str) -> Option<Packaging<'a>> {
+        let mut moving = self.moving.lock().unwrap();
+        // Only packing itself refuses: a computer whose connection broke afterwards may ask again.
+        if moving.get(id).is_some_and(|mark| matches!(mark.phase, MovePhase::Packaging(_))) {
+            return None;
         }
+        let owner = Arc::new(());
+        moving.insert(id.to_owned(), MoveMark {
+            phase: MovePhase::Packaging(owner.clone()),
+            deadline: Instant::now() + MOVE_TIMEOUT,
+        });
+        Some(Packaging { manager: self, id, owner })
+    }
+
+    /// Only the token issued for this move can renew it or report a failed move.
+    pub(crate) fn package_activity(&self, token: &str, keep: bool) {
+        self.moving.lock().unwrap().retain(|_, mark| {
+            if !matches!(&mark.phase, MovePhase::Packaged(issued) if issued == token) {
+                return true;
+            }
+            if !keep || !mark.is_live() {
+                return false;
+            }
+            mark.deadline = Instant::now() + MOVE_TIMEOUT;
+            true
+        });
+    }
+
+    /// Returns whether the host change settled a live move.
+    pub(crate) fn clear_move(&self, id: &str) -> bool {
+        self.moving.lock().unwrap().remove(id).is_some_and(|mark| mark.is_live())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn age_move(&self, id: &str, age: Duration) {
+        let mut moving = self.moving.lock().unwrap();
+        let mark = moving.get_mut(id).unwrap();
+        mark.deadline = mark.deadline.checked_sub(age).unwrap_or_else(Instant::now);
     }
 
     /// A handover that never completed stops blocking after a while.
@@ -296,7 +377,7 @@ impl CodeManager {
             .lock()
             .unwrap()
             .get(code_session_id)
-            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(15 * 60))
+            .is_some_and(MoveMark::is_live)
     }
 
     pub fn is_running(&self, code_session_id: &str) -> bool {

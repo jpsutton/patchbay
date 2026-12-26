@@ -201,6 +201,139 @@ fn host_of(n: &Node, id: &str) -> Option<String> {
     n.state.db.get_code_session(id).unwrap().and_then(|s| s.host_node)
 }
 
+fn move_session(n: &Node, folder: &str) -> String {
+    n.state.db.create_code_session(&n.dir.join(folder).to_string_lossy(), None, "codex", "default").unwrap().id
+}
+
+async fn move_rpc(n: &Node, method: &str, params: Value) -> anyhow::Result<Value> {
+    mesh::RpcHandler::call(&MeshRpc { state: n.state.clone() }, "peer".into(), method.into(), params).await
+}
+
+#[tokio::test]
+async fn long_packaging_blocks_until_success_then_gets_a_fresh_deadline() {
+    let n = node("long-packaging");
+    std::fs::create_dir(n.dir.join("work")).unwrap();
+    let id = move_session(&n, "work");
+    let mut agent = n.state.code.attach_test_agent(&id);
+    let mut package = std::pin::pin!(package_local(&n.state, &id, "handoff", Vec::new()));
+    let reply = tokio::select! {
+        result = &mut package => panic!("packaging returned before the drain: {result:?}"),
+        cmd = agent.recv() => match cmd {
+            Some(code::acp::AgentCmd::DrainQueuedAgent { reply }) => reply,
+            _ => panic!("the queue was not asked for first"),
+        },
+    };
+
+    n.state.code.age_move(&id, Duration::from_secs(16 * 60));
+    assert!(n.state.code.is_moving(&id));
+    let overlap = package_local(&n.state, &id, "handoff", Vec::new()).await.unwrap_err();
+    assert_eq!(overlap.to_string(), "this session is being moved to another computer");
+    reply.send(Vec::new()).unwrap();
+    package.await.unwrap();
+    assert!(n.state.code.is_moving(&id));
+    n.state.code.age_move(&id, Duration::from_secs(16 * 60));
+    assert!(!n.state.code.is_moving(&id));
+}
+
+#[tokio::test]
+async fn fetch_and_successful_package_done_renew_only_the_active_move() {
+    let n = node("move-renewal");
+    std::fs::create_dir(n.dir.join("work")).unwrap();
+    let id = move_session(&n, "work");
+    let package = || package_local(&n.state, &id, "handoff", Vec::new());
+    let fetch = |token: &str| move_rpc(&n, "code.fetch", json!({ "token": token, "name": "workspace.tar" }));
+    let done = |token: &str, moved| move_rpc(&n, "code.package_done", json!({ "id": id, "token": token, "moved": moved }));
+    let ten_minutes = Duration::from_secs(10 * 60);
+    let six_minutes = Duration::from_secs(6 * 60);
+
+    let first = package().await.unwrap();
+    let token = first["token"].as_str().unwrap();
+    n.state.code.age_move(&id, ten_minutes);
+    fetch(token).await.unwrap();
+    n.state.code.age_move(&id, six_minutes);
+    assert!(n.state.code.is_moving(&id), "fetch renewed the move");
+    n.state.code.age_move(&id, Duration::from_secs(4 * 60));
+    done(token, true).await.unwrap();
+    n.state.code.age_move(&id, six_minutes);
+    assert!(n.state.code.is_moving(&id), "successful completion renewed the move");
+    n.state.code.age_move(&id, ten_minutes);
+    assert!(!n.state.code.is_moving(&id), "the completed move still expires");
+
+    let second = package().await.unwrap();
+    let token = second["token"].as_str().unwrap();
+    let forged = format!("handoff-{id}-{}", db::new_id());
+    let outbox = handoff::outbox(&n.state.data_dir);
+    std::fs::create_dir(outbox.join(&forged)).unwrap();
+    std::fs::write(outbox.join(&forged).join("workspace.tar"), b"test").unwrap();
+    n.state.code.age_move(&id, ten_minutes);
+    fetch(&forged).await.unwrap();
+    n.state.code.age_move(&id, six_minutes);
+    assert!(!n.state.code.is_moving(&id), "an unknown token cannot renew this session");
+    fetch(token).await.unwrap();
+    assert!(!n.state.code.is_moving(&id), "an expired move cannot be revived");
+
+    let third = package().await.unwrap();
+    done(third["token"].as_str().unwrap(), false).await.unwrap();
+    assert!(!n.state.code.is_moving(&id), "failed completion clears the mark");
+}
+
+#[tokio::test]
+async fn late_fetch_and_package_done_cannot_recreate_a_cleared_move() {
+    let n = node("late-move-rpcs");
+    std::fs::create_dir(n.dir.join("work")).unwrap();
+    let id = move_session(&n, "work");
+    let package = package_local(&n.state, &id, "handoff", Vec::new()).await.unwrap();
+    let token = package["token"].as_str().unwrap();
+    assert!(n.state.code.clear_move(&id));
+    move_rpc(&n, "code.fetch", json!({ "token": token, "name": "workspace.tar" })).await.unwrap();
+    assert!(!n.state.code.is_moving(&id), "fetch after sync cannot recreate the mark");
+    move_rpc(&n, "code.package_done", json!({ "id": id, "token": token, "moved": true })).await.unwrap();
+    assert!(!n.state.code.is_moving(&id), "completion after sync cannot recreate the mark");
+}
+
+#[tokio::test]
+async fn a_move_whose_answer_was_lost_can_be_asked_for_again() {
+    let n = node("move-retry");
+    std::fs::create_dir(n.dir.join("work")).unwrap();
+    let id = move_session(&n, "work");
+    let lost = package_local(&n.state, &id, "handoff", Vec::new()).await.unwrap();
+    let again = package_local(&n.state, &id, "handoff", Vec::new()).await.unwrap();
+    let failed = |p: &Value| move_rpc(&n, "code.package_done", json!({ "id": id, "token": p["token"], "moved": false }));
+    failed(&lost).await.unwrap();
+    assert!(n.state.code.is_moving(&id), "the first try's late failure does not end the second");
+    failed(&again).await.unwrap();
+    assert!(!n.state.code.is_moving(&id));
+}
+
+#[tokio::test]
+async fn packaging_error_clears_the_move() {
+    let n = node("packaging-error");
+    let id = move_session(&n, "missing-work");
+    let error = package_local(&n.state, &id, "handoff", Vec::new()).await.unwrap_err();
+    assert!(error.to_string().contains("doesn't exist on this computer"), "{error:#}");
+    assert!(!n.state.code.is_moving(&id));
+}
+
+#[tokio::test]
+async fn a_session_gone_after_drain_clears_the_move_on_early_return() {
+    let n = node("packaging-session-gone");
+    let id = move_session(&n, "work");
+    let mut agent = n.state.code.attach_test_agent(&id);
+    let mut package = std::pin::pin!(package_local(&n.state, &id, "handoff", Vec::new()));
+    let reply = tokio::select! {
+        result = &mut package => panic!("packaging returned before the drain: {result:?}"),
+        cmd = agent.recv() => match cmd {
+            Some(code::acp::AgentCmd::DrainQueuedAgent { reply }) => reply,
+            _ => panic!("the queue was not asked for first"),
+        },
+    };
+    assert!(n.state.code.is_moving(&id));
+    n.state.db.delete_code_session(&id).unwrap();
+    reply.send(Vec::new()).unwrap();
+    assert_eq!(package.await.unwrap_err().to_string(), "no such session");
+    assert!(!n.state.code.is_moving(&id));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn move_take_over_and_orphaned_work() {
     // Backstop, not a guarantee: it fires only while the body yields (a blocked `spawn_blocking` thread would

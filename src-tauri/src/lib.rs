@@ -5559,7 +5559,8 @@ async fn package_local(state: &AppState, id: &str, kind: &str, have: Vec<String>
     if state.code.is_busy(id) {
         anyhow::bail!("the agent is in the middle of a turn; move the session once it finishes");
     }
-    state.code.set_moving(id, true);
+    let packaging = state.code.begin_packaging(id)
+        .ok_or_else(|| anyhow::anyhow!("this session is being moved to another computer"))?;
     // Tell the senders of queued peer messages, then let the agent flush its session files
     // before they're copied (pb-20261107-30).
     let deadline = std::time::Instant::now() + NOTICE_BUDGET;
@@ -5571,21 +5572,14 @@ async fn package_local(state: &AppState, id: &str, kind: &str, have: Vec<String>
     }).await?;
     let s = state.db.get_code_session(id)?.ok_or_else(|| anyhow::anyhow!("no such session"))?;
     let (dir, home, kind2) = (state.data_dir.clone(), agent_home(state), kind.to_owned());
-    let res = tokio::task::spawn_blocking(move || handoff::package(&dir, &home, &s, &kind2, &have)).await?;
-    match res {
-        Ok((out, meta)) => {
-            // Packed, so it goes; the senders are told while the session is still this computer's. A deadline
-            // of its own: packing may have taken longer than the first one.
-            let deadline = std::time::Instant::now() + NOTICE_BUDGET;
-            usage_reset::drop_waiting(state, id, "the session was moved to another computer", deadline).await;
-            let token = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            Ok(serde_json::json!({ "token": token, "meta": meta }))
-        }
-        Err(e) => {
-            state.code.set_moving(id, false);
-            Err(e)
-        }
-    }
+    let (out, meta) = tokio::task::spawn_blocking(move || handoff::package(&dir, &home, &s, &kind2, &have)).await??;
+    // Packed, so it goes; the senders are told while the session is still this computer's. A deadline
+    // of its own: packing may have taken longer than the first one.
+    let deadline = std::time::Instant::now() + NOTICE_BUDGET;
+    usage_reset::drop_waiting(state, id, "the session was moved to another computer", deadline).await;
+    let token = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    packaging.succeeded(token.clone());
+    Ok(serde_json::json!({ "token": token, "meta": meta }))
 }
 
 /// A name a mesh peer chose for a package folder or a file in it, as an ALLOW-LIST of the shape: 1 to 200
@@ -5989,6 +5983,7 @@ impl mesh::RpcHandler for MeshRpc {
                 if [token, name].iter().any(|x| !plain_package_name(x)) {
                     anyhow::bail!("bad name");
                 }
+                state.code.package_activity(token, true);
                 let path = handoff::outbox(&state.data_dir).join(token).join(name);
                 mesh::node::read_chunk(&state.data_dir, path, p["offset"].as_u64().unwrap_or(0)).await
             }
@@ -5996,9 +5991,9 @@ impl mesh::RpcHandler for MeshRpc {
                 let token = param(&p, "token")?;
                 if plain_package_name(token) {
                     let _ = tokio::fs::remove_dir_all(handoff::outbox(&state.data_dir).join(token)).await;
-                }
-                if p["moved"].as_bool() == Some(false) && token.starts_with("handoff-") {
-                    state.code.set_moving(&id()?, false);
+                    if let Some(moved) = p["moved"].as_bool() {
+                        state.code.package_activity(token, moved);
+                    }
                 }
                 Ok(Value::Null)
             }
@@ -6165,9 +6160,8 @@ impl mesh::RpcHandler for MeshRpc {
             if prev.as_deref() != Some(me.as_str()) {
                 continue;
             }
-            if state.code.is_moving(id) {
+            if state.code.clear_move(id) {
                 // We handed it over ourselves.
-                state.code.set_moving(id, false);
                 continue;
             }
             // Taken over elsewhere while we were away: keep whatever we did since, in the
