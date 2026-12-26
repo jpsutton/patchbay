@@ -2016,8 +2016,6 @@ fn prepare_grok(
 pub(crate) mod tests {
     use super::*;
 
-    /// pb-20261224-27: listing agents in a test names an installed CLI but never starts it, not even for
-    /// `--version`. `git` stands in for one: it is installed, is no fixture, and would print a version.
     #[test]
     fn only_cursor_gets_the_parameterized_model_picker() {
         for kind in AgentKind::ALL {
@@ -2025,6 +2023,8 @@ pub(crate) mod tests {
         }
     }
 
+    /// pb-20261224-27: listing agents in a test names an installed CLI but never starts it, not even for
+    /// `--version`. `git` stands in for one: it is installed, is no fixture, and would print a version.
     #[test]
     fn a_test_never_starts_an_installed_agent_to_ask_its_version() {
         let git = which("git").expect("git is installed").to_string_lossy().into_owned();
