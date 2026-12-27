@@ -512,6 +512,19 @@ mod tests {
         chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").unwrap()
     }
 
+    /// Cursor's ids changed shape; one saved in a role must still save and start a session. A role's
+    /// model is a `model_ref`, which Cursor never launches with (only `agent_model`).
+    #[test]
+    fn an_old_cursor_variant_id_in_a_role_still_starts_a_session() {
+        let dir = crate::test_support::TestDir::new("pb", "role-cursor-model");
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::open_state(dir.to_path_buf(), std::sync::Arc::new(|_: &str, _: serde_json::Value| {})).unwrap();
+        let old = "composer-2.5[fast=true]";
+        let role = state.db.save_library_role(None, "Desk", "role text", false, Some("cursor"), Some(old)).unwrap();
+        let session = crate::create_code_session_local(&state, &dir.to_string_lossy(), role.model_ref.as_deref(), role.agent.clone(), None).unwrap();
+        assert_eq!((session.model_ref.as_deref(), session.agent_model), (Some(old), None));
+    }
+
     #[test]
     fn a_role_title_names_role_project_and_day_and_the_second_one_the_time() {
         let now = at("2026-12-23 13:00");
