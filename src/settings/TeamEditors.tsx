@@ -516,8 +516,8 @@ export function TemplatesEditor() {
                 onChange={(e) => setDraft({ ...draft, allowWorkerCommit: e.target.checked })}
               />
               <span>
-                Allow workers to run read-only <code className="text-[10px]">ls</code> /{" "}
-                <code className="text-[10px]">cat</code> inside their assigned worktree without asking.
+                Allow Codex workers to run read-only <code className="text-[10px]">ls</code> /{" "}
+                <code className="text-[10px]">cat</code> inside their assigned worktree without asking. Other workers always ask.
                 <span className="mt-1 block text-muted">
                   Git add/commit prompt the human once per command (allow-once only — no &quot;don&apos;t ask again&quot;).
                   Read-only git (<code className="text-[10px]">status</code> / <code className="text-[10px]">diff</code> /{" "}

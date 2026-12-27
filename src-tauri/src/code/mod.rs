@@ -603,8 +603,10 @@ impl CodeManager {
                 let data_dir = data_dir.to_path_buf();
                 let csid = csid.clone();
                 // U1: immutable for this ACP connection — captured at spawn, not re-read from DB.
+                let agent = session.agent.clone();
                 Arc::new(move |tool_call, options| {
-                    decide_session_auto_approve(
+                    decide_session_auto_approve_as(
+                        &agent,
                         &data_dir,
                         &db,
                         &csid,
@@ -1072,8 +1074,10 @@ impl CodeManager {
 
 /// Shared auto-approve closure body (G1/U1). Worker-git floor returns ask (None) before team-tool
 /// allow, saved permission rules, and mode policy — no rule or Always mode can approve it.
-/// `process_launched_as_worker` is the spawn-time capture for this ACP connection (U1).
-pub fn decide_session_auto_approve(
+/// `agent` and `process_launched_as_worker` are the spawn-time captures for this ACP connection (U1).
+#[allow(clippy::too_many_arguments)]
+pub fn decide_session_auto_approve_as(
+    agent: &str,
     data_dir: &Path,
     db: &Db,
     code_session_id: &str,
@@ -1082,28 +1086,30 @@ pub fn decide_session_auto_approve(
     options: &serde_json::Value,
     process_launched_as_worker: bool,
 ) -> Option<(String, String)> {
-    let agent = db
-        .get_code_session(code_session_id)
-        .ok()
-        .flatten()
-        .map(|s| s.agent)
-        .unwrap_or_default();
+    let row = db.get_code_session(code_session_id).ok().flatten();
+    let same_agent = row.as_ref().is_some_and(|s| s.agent == agent);
+    // The floor's team-tool exemption needs the saved agent to be the one that was started, as the
+    // approval below does. No agent matches a team tool under an empty name.
     if crate::teams::worker_git_floor_must_ask(
         data_dir,
         code_session_id,
         tool_call,
         process_launched_as_worker,
-        &agent,
+        if same_agent { agent } else { "" },
     ) {
+        return None;
+    }
+    // A worker whose saved agent is no longer the one that was started asks.
+    if process_launched_as_worker && row.as_ref().is_some_and(|s| s.agent != agent) {
         return None;
     }
     // An unattended scheduled run gets no standing team approval: the default-mode rules decide, and the
     // first thing they do not settle ends the run.
     let unattended = crate::scheduler::is_unattended(db, code_session_id);
     if !unattended
-        && !agent.is_empty()
+        && same_agent
         && let Some(hit) =
-            crate::teams::allow_team_tool(data_dir, code_session_id, &agent, tool_call, options, session_cwd)
+            crate::teams::allow_team_tool(data_dir, code_session_id, agent, tool_call, options, session_cwd)
     {
         return Some(hit);
     }
@@ -1119,6 +1125,7 @@ pub fn decide_session_auto_approve(
     let mode = if unattended {
         "default".into()
     } else {
+        // Read again here: the mode may have been lowered since the row was read above.
         db.get_code_session(code_session_id)
             .ok()
             .flatten()
@@ -1126,6 +1133,23 @@ pub fn decide_session_auto_approve(
             .unwrap_or_else(|| "default".into())
     };
     permissions::decide(&mode, &rules, session_cwd, tool_call, options)
+}
+
+/// [`decide_session_auto_approve_as`] for a session started with the agent its row names.
+#[cfg(test)]
+pub fn decide_session_auto_approve(
+    data_dir: &Path,
+    db: &Db,
+    code_session_id: &str,
+    session_cwd: &str,
+    tool_call: &serde_json::Value,
+    options: &serde_json::Value,
+    process_launched_as_worker: bool,
+) -> Option<(String, String)> {
+    let agent = db.get_code_session(code_session_id).ok().flatten().map(|s| s.agent).unwrap_or_default();
+    decide_session_auto_approve_as(
+        &agent, data_dir, db, code_session_id, session_cwd, tool_call, options, process_launched_as_worker,
+    )
 }
 
 #[cfg(test)]

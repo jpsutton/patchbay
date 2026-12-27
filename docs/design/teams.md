@@ -137,7 +137,9 @@ The class list and the examples are editable text; Patchbay only routes by class
 
 Templates may also set `allow_worker_commit` (off by default; built-ins never carry it). **In #449
 that opt-in does not auto-approve any worker git** — it only allows unattended read-only `ls` /
-`cat` inside the assigned worktree (clean-string tokenizer, paths inside the worktree). **C floor
+`cat` inside the assigned worktree (clean-string tokenizer, paths inside the worktree), and only for an
+agent whose adapter reports the folder each command runs in: Codex. Native workers, and any agent not
+known to report it, do not get it, and their worker-git prompt shows no folder. **C floor
 (product, pb-20261113-08):** Patchbay never auto-approves any worker git command (`add` / `commit`
 and read-only `status` / `diff` / `log`), for any agent kind. Add/commit prompt the human once per
 command (allow-once only — no "don't ask again" / `accept_execpolicy_amendment`). No setting may

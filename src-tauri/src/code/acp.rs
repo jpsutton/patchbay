@@ -1142,6 +1142,8 @@ pub struct SpawnSpec {
 struct UiClient {
     sink: Sink,
     code_session_id: String,
+    /// The agent's id (`AgentKind`).
+    agent: String,
     data_dir: PathBuf,
     pending: PendingPermissions,
     questions: PendingQuestions,
@@ -1764,6 +1766,7 @@ mod tool_call_tests {
         let client = UiClient {
             sink: Arc::new(|_| {}),
             code_session_id: "c".into(),
+            agent: "patchbay".into(),
             data_dir: std::env::temp_dir().join("acp-test-no-teams"),
             pending: Arc::default(),
             questions: Arc::default(),
@@ -1939,6 +1942,7 @@ mod tool_call_tests {
         let client = UiClient {
             sink,
             code_session_id: "c".into(),
+            agent: "patchbay".into(),
             data_dir: std::env::temp_dir().join("acp-test-no-teams"),
             pending,
             questions: Arc::default(),
@@ -1983,6 +1987,7 @@ mod tool_call_tests {
         let client = UiClient {
             sink,
             code_session_id: session.id.clone(),
+            agent: "patchbay".into(),
             data_dir: dir.to_path_buf(),
             pending: pending.clone(),
             questions: Arc::default(),
@@ -2051,6 +2056,7 @@ mod tool_call_tests {
         let client = UiClient {
             sink: Arc::new(move |env| sink_events.lock().unwrap().push(env.event)),
             code_session_id: "run".into(),
+            agent: "patchbay".into(),
             data_dir: dir.join("no-teams"),
             pending: pending.clone(),
             questions: questions.clone(),
@@ -2491,7 +2497,7 @@ impl UiClient {
             return json!({ "outcome": { "outcome": "cancelled" } });
         }
         // Worker git that was not auto-approved: host command + hooks warn; strip persistent/unknown options.
-        crate::teams::enrich_worker_git_permission(&self.data_dir, &self.code_session_id, &mut raw);
+        crate::teams::enrich_worker_git_permission(&self.data_dir, &self.code_session_id, &self.agent, &mut raw);
         // Option ids still offered after enrich (C2/G3). respond_permission refuses any other id and
         // keeps the request pending; a later allow_once / reject completes normally.
         let offered: Vec<String> = raw["options"]
@@ -2935,6 +2941,7 @@ async fn run(
     let client = UiClient {
         sink: sink.clone(),
         code_session_id: csid.clone(),
+        agent: agent.clone(),
         data_dir,
         pending: pending.clone(),
         questions: questions.clone(),
