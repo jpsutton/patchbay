@@ -3119,8 +3119,7 @@ async fn run(
 
     // Agents that keep their own model list: reselect the model this session last used.
     let parameterized = extensions.parameterized_models;
-    let want = initial_model.as_deref().and_then(|saved| model_to_restore(&cfg.models, saved, parameterized));
-    if let Some(want) = &want {
+    if let Some(want) = &initial_model.as_deref().and_then(|saved| model_to_restore(&cfg.models, saved, parameterized)) {
         let result = wait_during_startup(set_model(&conn, &session_id, &cfg.ids(), want), &mut child, &mut rx, &mut startup_commands).await;
         match result {
             StartupResult::Stopped => { end_commands(&mut rx, &mut startup_commands, "the agent stopped during startup"); close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?; return Ok(()); }
@@ -3131,12 +3130,6 @@ async fn run(
             StartupResult::Ready(Err(e)) => tracing::warn!("could not restore model {want}: {e:#}"),
         }
         *config_ids.borrow_mut() = cfg.ids();
-    }
-    if parameterized
-        && let Some(saved) = initial_model.as_deref()
-        && let Some(message) = model_not_restored(&cfg.models, saved, want.is_some())
-    {
-        emit(&sink, &csid, CodeEvent::Notice { message });
     }
 
     // Agents with approval policies of their own: start in the one that asks.
@@ -3240,6 +3233,13 @@ async fn run(
         );
     }
     emit(&sink, &csid, CodeEvent::Status { state: "ready".into(), message: None });
+    // Only now: a window takes anything before `SessionReady` for a replay of the conversation,
+    // and drops the turns it had saved.
+    if parameterized
+        && let Some(message) = initial_model.as_deref().and_then(|saved| model_not_restored(&cfg.models, saved))
+    {
+        emit(&sink, &csid, CodeEvent::Notice { message });
+    }
     *config.borrow_mut() = cfg;
 
     let drop_questions = |questions: &PendingQuestions| {
@@ -4609,16 +4609,15 @@ fn model_to_restore(models: &Value, saved: &str, parameterized: bool) -> Option<
     (offers(want) && models["currentModelId"].as_str() != Some(want)).then(|| want.to_owned())
 }
 
-/// What to tell the person when a Cursor session did not start on its saved model. `asked`: Cursor
-/// offered that model and was asked to switch to it. Params don't count: see `model_to_restore`.
-fn model_not_restored(models: &Value, saved: &str, asked: bool) -> Option<String> {
+/// What to tell the person when a Cursor session did not start on its saved model. Params don't
+/// count: see `model_to_restore`.
+fn model_not_restored(models: &Value, saved: &str) -> Option<String> {
     let base = |id: &str| id.split('[').next().unwrap_or_default().to_owned();
     // Both ids come from outside: the saved one may be synced from another computer.
     let shown = |id: String| id.chars().filter(|c| !c.is_control()).take(80).collect::<String>();
     let (saved, current) = (base(saved), base(models["currentModelId"].as_str()?));
-    let what = if asked { "did not switch to" } else { "does not offer" };
     (saved != current)
-        .then(|| format!("Cursor {what} the saved model {}. This session uses {}.", shown(saved), shown(current)))
+        .then(|| format!("This session could not use the saved model {}. It uses {}.", shown(saved), shown(current)))
 }
 
 /// Select a model through the config option when the agent has one, else `session/set_model`.
@@ -5786,6 +5785,13 @@ for line in sys.stdin:
         join_within(thread);
     }
 
+    /// Everything the start said, once the agent is stopped, so a late line is not missed.
+    fn notices_after_stop(fake: Fake) -> Vec<String> {
+        let events = fake.0.clone();
+        stop_fake(fake);
+        errors_and_notices(&events).1
+    }
+
     #[test]
     fn the_parameterized_picker_is_advertised_only_when_the_agent_asks_for_it() {
         for on in [true, false] {
@@ -5848,8 +5854,7 @@ for line in sys.stdin:
                 assert_eq!(option_value(&options, id), Some(*value), "{model} {id}");
             }
             assert_eq!(received, sent, "resume set nothing");
-            assert_eq!(errors_and_notices(&fake.0).1, [""; 0]);
-            stop_fake(fake);
+            assert_eq!(notices_after_stop(fake), [""; 0]);
         }
     }
 
@@ -5871,8 +5876,7 @@ for line in sys.stdin:
                 let (model, options, received, fake) = cursor_start(&dir, &flags, Some(seed), true);
                 assert_eq!((model.as_str(), option_value(&options, row)), (base, Some(kept)));
                 assert_eq!(received, format!("model={base}\n"), "only the model was set");
-                assert_eq!(errors_and_notices(&fake.0).1, [""; 0]);
-                stop_fake(fake);
+                assert_eq!(notices_after_stop(fake), [""; 0]);
             }
         }
     }
@@ -5885,14 +5889,13 @@ for line in sys.stdin:
         let (model, _, received, fake) = cursor_start(&dir, &flags, Some(seed), true);
         assert_eq!(model, "composer-2.5[fast=true]");
         assert_eq!(received, "model=composer-2.5[fast=true]\n");
-        assert_eq!(errors_and_notices(&fake.0).1, [""; 0]);
-        stop_fake(fake);
+        assert_eq!(notices_after_stop(fake), [""; 0]);
     }
 
     #[test]
     fn a_saved_model_that_cant_be_restored_is_said_once_and_the_agents_model_stays() {
         let long = format!("--initial-model=a\nb\u{1b}{}[fast=true]", "x".repeat(200));
-        let cut = format!("Cursor does not offer the saved model ab{}. This session uses composer-2.5.", "x".repeat(78));
+        let cut = format!("This session could not use the saved model ab{}. It uses composer-2.5.", "x".repeat(78));
         // Not offered in any spelling, offered but refused, a bare id on a CLI that has only
         // variants, and an id that is not fit to show as it is.
         for (flags, uses, asked, said) in [
@@ -5900,27 +5903,32 @@ for line in sys.stdin:
                 &["--initial-model=gone-1[fast=true]"][..],
                 "composer-2.5",
                 "",
-                "Cursor does not offer the saved model gone-1. This session uses composer-2.5.",
+                "This session could not use the saved model gone-1. It uses composer-2.5.",
             ),
             (
                 &["--refuse-model", "--initial-model=grok-4.7[effort=high]"],
                 "composer-2.5",
                 "model=grok-4.7\n",
-                "Cursor did not switch to the saved model grok-4.7. This session uses composer-2.5.",
+                "This session could not use the saved model grok-4.7. It uses composer-2.5.",
             ),
             (
                 &["--variants-only", "--initial-model=grok-4.7"],
                 "composer-2.5[fast=true]",
                 "",
-                "Cursor does not offer the saved model grok-4.7. This session uses composer-2.5.",
+                "This session could not use the saved model grok-4.7. It uses composer-2.5.",
             ),
             (&[long.as_str()], "composer-2.5", "", cut.as_str()),
         ] {
             let dir = crate::test_support::TestDir::new("pb", "acp-picker-gone");
             let (model, _, received, fake) = cursor_start(&dir, flags, None, true);
             assert_eq!((model.as_str(), received.as_str()), (uses, asked));
-            assert_eq!(errors_and_notices(&fake.0).1, [said]);
-            stop_fake(fake);
+            let events = fake.0.clone();
+            assert_eq!(notices_after_stop(fake), [said]);
+            // A window takes anything before `SessionReady` for a replay of the conversation and
+            // drops the saved turns: see scripts/restoreNotice.selftest.mjs.
+            let at = |what: fn(&CodeEvent) -> bool| events.lock().unwrap().iter().position(what).unwrap();
+            let ready = at(|e| matches!(e, CodeEvent::SessionReady { .. }));
+            assert!(ready < at(|e| matches!(e, CodeEvent::Notice { .. })), "{:?}", events.lock().unwrap());
         }
     }
 
@@ -5929,8 +5937,7 @@ for line in sys.stdin:
     fn only_cursor_sessions_say_a_saved_model_was_not_restored() {
         let dir = crate::test_support::TestDir::new("pb", "acp-picker-other");
         let (.., fake) = cursor_start(&dir, &["--initial-model=gone-1"], None, false);
-        assert_eq!(errors_and_notices(&fake.0).1, [""; 0]);
-        stop_fake(fake);
+        assert_eq!(notices_after_stop(fake), [""; 0]);
     }
 
     fn spawn_fake_agent_run(
