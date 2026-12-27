@@ -28,6 +28,7 @@ try {
   const { useStore } = await server.ssrLoadModule("/src/lib/store.ts");
   const { api } = await server.ssrLoadModule("/src/lib/ipc.ts");
   const { copyText } = await server.ssrLoadModule("/src/components/CopyButton.tsx");
+  const { copyText: copyTerminalText } = await server.ssrLoadModule("/src/lib/clipboard.ts");
   const { ManualCopyDialog } = await server.ssrLoadModule("/src/components/ManualCopyDialog.tsx");
   const { ShortcutsDialog } = await server.ssrLoadModule("/src/components/ShortcutsDialog.tsx");
   const host = win.document.body.appendChild(win.document.createElement("div"));
@@ -65,6 +66,31 @@ try {
     await act(async () => win.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
     assert.equal(host.querySelector("textarea"), null, "Escape closes it");
   }
+
+  // Without a clipboard the older copy command still works from a tap, plain HTTP included.
+  const button = host.appendChild(win.document.createElement("button"));
+  button.focus();
+  let copied;
+  win.document.execCommand = (cmd) => {
+    const el = win.document.activeElement;
+    copied = [cmd, el.value?.slice(el.selectionStart, el.selectionEnd)];
+    return true;
+  };
+  for (const [name, value] of [["absent", undefined], ["denied", denied]]) {
+    clipboard(value);
+    copied = null;
+    assert.equal(await copyText("by tap\nline two"), true, name);
+    assert.deepEqual(copied, ["copy", "by tap\nline two"], name);
+    assert.equal(useStore.getState().manualCopy, null, `${name}: no dialog`);
+    assert.equal(win.document.querySelector("textarea"), null, `${name}: nothing left behind`);
+    assert.equal(win.document.activeElement, button, `${name}: focus is back`);
+  }
+  copied = null;
+  clipboard(undefined);
+  await copyTerminalText("from the terminal");
+  assert.deepEqual(copied, ["copy", "from the terminal"]);
+  win.document.execCommand = () => false;
+  await assert.rejects(copyTerminalText("refused"), "a refused copy is reported");
 
   let wrote;
   clipboard({ writeText: async (t) => { wrote = t; } });

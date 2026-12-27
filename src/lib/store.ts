@@ -45,7 +45,7 @@ import { setIconSize } from "./iconSize";
 import { notifyInBackground } from "./notify";
 import { endedRunsForNotice, runStateLabel, seedRunStates, taskName } from "./scheduled";
 import { activityOf, strongest, type Activity } from "./activity";
-import { isRemoteApp } from "./platform";
+import { isNarrowWeb, isRemoteApp } from "./platform";
 import { applyUnqueued, handBack } from "./queueMirror";
 import { sameLive, type CodeLive } from "./sessionLive";
 import { loadStringList, saveStringList } from "./manualOrder";
@@ -133,6 +133,8 @@ export interface CodeState {
    * transcript exists: saving the view would replace a fuller one, so it doesn't.
    */
   partial: boolean;
+  /** The turns came from the session file on the host, so a loading agent's replay of it is skipped. */
+  fileHistory: boolean;
   /**
    * Built only from live events: this window never opened the session (every window gets every
    * session's events), so it holds just the turns seen since. Never saved, since that would replace
@@ -227,6 +229,7 @@ export const emptyCode = (): CodeState => ({
   status: "idle",
   busy: false,
   partial: false,
+  fileHistory: false,
   placeholder: false,
   entries: [],
   toolCalls: {},
@@ -428,6 +431,8 @@ export interface ConfirmRequest {
   /** A second way to go on, between Cancel and the confirm button; it comes back as `alt` with `ok` false. */
   altLabel?: string;
   danger?: boolean;
+  /** Focus Cancel instead of the confirm button, so that Enter changes nothing. */
+  focusCancel?: boolean;
   checkbox?: { label: string; checked: boolean };
   /** A text field, e.g. for renaming; its value comes back in `text`. */
   input?: { value: string; label: string };
@@ -798,9 +803,18 @@ function reduceUpdate(s: CodeState, u: AcpUpdate, agent: AgentId | undefined): C
   }
 }
 
+/** Patchbay's own agent showing the stored conversation while it loads a session (`_meta.sessionLoadReplay`). */
+function isLoadReplay(e: CodeEvent): boolean {
+  const u = e.type === "update" ? e.update : e.type === "unrecognized" ? e.raw : null;
+  return (u as { _meta?: { sessionLoadReplay?: unknown } } | null)?._meta?.sessionLoadReplay === true;
+}
+
 /** One Code event applied to a session's state; notifications and saves happen here too. */
 function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "title" }>): CodeState {
   let next: CodeState = s;
+  // The session file's page is on screen already: what the agent replays from that file while it
+  // loads would show every turn twice. A message it adds while loading carries no mark.
+  if (s.fileHistory && isLoadReplay(e)) return s;
   switch (e.type) {
     case "status":
       next = {
@@ -1104,6 +1118,9 @@ function loadSidebarCollapsed(): boolean {
 
 /** The catalog last loaded, to tell a real change from a reload. */
 let catalogKey: string | null = null;
+/** Numbers catalog reads, and the newest one applied: an older answer that lands after it is dropped. */
+let catalogSeq = 0;
+let catalogApplied = 0;
 /** Counts session-list loads, so only the latest one's answer is kept. */
 let codeSessionsSeq = 0;
 let codeLiveSeq = 0;
@@ -1194,6 +1211,11 @@ function syncPanes(list: CodeSession[]) {
 
 /** Monotonic id so two inserts in the same millisecond still look like different requests. */
 let nextComposerInsertId = 0;
+
+/** Temporarily hide the narrow browser sidebar without saving a preference. */
+export function hideNarrowSidebar() {
+  if (isNarrowWeb()) useStore.setState({ sidebarCollapsed: true });
+}
 
 export const useStore = create<Store>((set, get) => ({
   mode: "chat",
@@ -1459,11 +1481,16 @@ export const useStore = create<Store>((set, get) => ({
     ),
 
   refreshCatalog: async () => {
+    // Calls can overlap. An older answer that lands after a newer one was applied is dropped, so it
+    // cannot undo it; one that lands first is kept, as the newer call may fail.
+    const seq = ++catalogSeq;
     const [providers, models, def] = await Promise.all([
       api.listProviders(),
       api.listModels(),
       api.getSetting("default_model"),
     ]);
+    if (seq < catalogApplied) return;
+    catalogApplied = seq;
     const defaultModelRef = def && models.some((m) => m.id === def) ? def : (models[0]?.id ?? null);
     set({ providers, models, defaultModelRef });
     // Agents built from the catalog restart when it really changed, not on every reload: a phone
@@ -1777,6 +1804,7 @@ export const useStore = create<Store>((set, get) => ({
     const paged = page ? partFromUpdates(id, page.updates) : null;
     const pagedView = page && paged
       ? {
+          fileHistory: true,
           entries: paged.entries,
           toolCalls: endBackground(paged.toolCalls),
           pagedFrom: page.start,

@@ -440,6 +440,9 @@ impl AgentCmd {
     }
 }
 
+/// How long the sender of a steered message waits for the agent to acknowledge it.
+const STEER_ACK_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 3 } else { 30 });
+
 /// How an agent takes a message mid-turn.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Steer {
@@ -891,10 +894,11 @@ fn start_turn(ctx: &TurnCtx, msg: UserMessage) -> Result<Delivery> {
             {
                 sync.goal.set(false);
             }
-            if result.is_err() {
-                // The ACP crate handles each update in a task of its own but wakes this one directly, so an
-                // update read together with the error can still be waiting. Let it go first: a tool call must
-                // be counted before the turn ends, or the re-wake would replay a turn that acted.
+            if result.is_err()
+                || matches!(&result, Ok(r) if matches!(r.stop_reason, acp::StopReason::Cancelled))
+            {
+                // The ACP crate handles updates in separate tasks. Give a tool call read alongside an
+                // error or a cancelled result time to count before the turn ends and can be replayed.
                 tokio::task::yield_now().await;
             }
             match result {
@@ -2235,6 +2239,19 @@ mod tool_call_tests {
         assert_eq!(last_update(&events)["_meta"], done);
     }
 
+    /// Patchbay's own agent marks what it replays while loading: windows need the mark to skip it.
+    #[test]
+    fn the_replay_mark_survives_the_typed_decoding() {
+        let (c, events, _tx) = client();
+        let mark = json!({ "sessionLoadReplay": true });
+        for kind in ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk"] {
+            notify(&c, json!({ "sessionUpdate": kind, "content": { "type": "text", "text": "x" }, "_meta": mark }));
+            assert_eq!(last_update(&events)["_meta"], mark, "{kind}");
+        }
+        notify(&c, json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Run", "status": "completed", "_meta": mark }));
+        assert_eq!(last_update(&events)["_meta"], mark);
+    }
+
     #[test]
     fn reannounced_tool_call_keeps_its_status_and_kind() {
         let (c, events, _tx) = client();
@@ -2966,6 +2983,10 @@ async fn run(
         // Ask Grok Build for `session_status` updates (context fill, session token totals).
         client_caps["_meta"]["x.ai/statusLine"] = json!(true);
     }
+    if extensions.parameterized_models {
+        // Without it Cursor lists one variant per model, so Fast can't be turned off.
+        client_caps["_meta"]["parameterizedModelPicker"] = json!(true);
+    }
     let init: acp::InitializeRequest = from_json(json!({
         "protocolVersion": 1,
         "clientCapabilities": client_caps,
@@ -3097,13 +3118,9 @@ async fn run(
     *config_ids.borrow_mut() = cfg.ids();
 
     // Agents that keep their own model list: reselect the model this session last used.
-    if let Some(want) = initial_model.filter(|m| {
-        cfg.models["currentModelId"].as_str() != Some(m.as_str())
-            && cfg.models["availableModels"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|x| x["modelId"].as_str() == Some(m.as_str())))
-    }) {
-        let result = wait_during_startup(set_model(&conn, &session_id, &cfg.ids(), &want), &mut child, &mut rx, &mut startup_commands).await;
+    let parameterized = extensions.parameterized_models;
+    if let Some(want) = &initial_model.as_deref().and_then(|saved| model_to_restore(&cfg.models, saved, parameterized)) {
+        let result = wait_during_startup(set_model(&conn, &session_id, &cfg.ids(), want), &mut child, &mut rx, &mut startup_commands).await;
         match result {
             StartupResult::Stopped => { end_commands(&mut rx, &mut startup_commands, "the agent stopped during startup"); close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?; return Ok(()); }
             StartupResult::QueueFull => { end_commands(&mut rx, &mut startup_commands, "the agent startup command queue is full"); close_at_startup(io_task, conn, &mut child, &group_stop_failed).await?; anyhow::bail!("the agent startup command queue is full"); }
@@ -3216,6 +3233,13 @@ async fn run(
         );
     }
     emit(&sink, &csid, CodeEvent::Status { state: "ready".into(), message: None });
+    // Only now: a window takes anything before `SessionReady` for a replay of the conversation,
+    // and drops the turns it had saved.
+    if parameterized
+        && let Some(message) = initial_model.as_deref().and_then(|saved| model_not_restored(&cfg.models, saved))
+    {
+        emit(&sink, &csid, CodeEvent::Notice { message });
+    }
     *config.borrow_mut() = cfg;
 
     let drop_questions = |questions: &PendingQuestions| {
@@ -3311,6 +3335,9 @@ async fn run(
     // Codex: the mode applied last, `None` when it reported none.
     let mut applied = start_mode.filter(|m| config.borrow().modes["currentModeId"].as_str() == Some(m.as_str()));
 
+    // Steers the agent has not answered. A refusal can still queue the message, also after its turn ended.
+    let mut unanswered_steers = 0usize;
+
     loop {
         tokio::select! {
             // A turn that has ended is seen before any command: a forced send then starts a turn
@@ -3351,6 +3378,7 @@ async fn run(
                 }
             }
             Some((msg, reply, resp, sent_at)) = steered_rx.recv() => {
+                unanswered_steers -= 1;
                 // Taken back by the user: the agent's answer decides nothing, it goes nowhere.
                 if retracted.remove(&msg.id) {
                     answer(reply, Ok(Delivery::Steered));
@@ -3454,8 +3482,20 @@ async fn run(
                             emit(&sink, &csid, msg.event(Delivery::Steered));
                             steered_in.insert(msg.id.clone(), msg.clone());
                             let (conn, steered, sent_at) = (conn.clone(), steered_tx.clone(), forces);
+                            unanswered_steers += 1;
                             tokio::task::spawn_local(async move {
-                                let resp = ext(&conn, method, params).await;
+                                let mut reply = reply;
+                                let mut request = std::pin::pin!(ext(&conn, method, params));
+                                // A limit on the agent's acknowledgement only: the turn goes on, nothing is cancelled.
+                                let resp = match tokio::time::timeout(STEER_ACK_WAIT, &mut request).await {
+                                    Ok(resp) => resp,
+                                    Err(_) => {
+                                        // Already shown as steered: the sender, who holds the session's admission
+                                        // lock, is answered now. A late refusal still queues the message.
+                                        answer(reply.take(), Ok(Delivery::Steered));
+                                        request.await
+                                    }
+                                };
                                 let _ = steered.send((msg, reply, resp, sent_at));
                             });
                         } else {
@@ -3565,6 +3605,7 @@ async fn run(
                             emit(&sink, &csid, msg.event(Delivery::Steered));
                             steered_in.insert(msg.id.clone(), msg.clone());
                             let (conn, steered, sent_at) = (conn.clone(), steered_tx.clone(), forces);
+                            unanswered_steers += 1;
                             tokio::task::spawn_local(async move {
                                 let resp = ext(&conn, method, params).await;
                                 let _ = steered.send((msg, None, resp, sent_at));
@@ -3629,7 +3670,7 @@ async fn run(
                     }
                     // Checked here, in the loop that owns the turn, the queue and the steers, so no prompt can slip
                     // in between the check and the switch.
-                    AgentCmd::SetModel { reply, exclusive: true, .. } if running || !queue.is_empty() || !steered_in.is_empty() => {
+                    AgentCmd::SetModel { reply, exclusive: true, .. } if running || !queue.is_empty() || !steered_in.is_empty() || unanswered_steers > 0 => {
                         let _ = reply.send(Err(anyhow!(crate::chatgpt_fence::BUSY)));
                     }
                     AgentCmd::SetModel { model_id, reply, .. } => {
@@ -4553,6 +4594,32 @@ fn auth_message(e: &acp::Error, init: &Value, login_hint: &str, again: bool) -> 
     }
 }
 
+/// The offered model to reselect for a saved id, unless it is already current. Cursor's variants
+/// picker saved ids like `base[params]`, where the parameterized one offers `base`. The params are
+/// not carried over: that picker had one variant per model, so they were never the person's
+/// choice, and applying them could turn Fast back on after it was switched off.
+fn model_to_restore(models: &Value, saved: &str, parameterized: bool) -> Option<String> {
+    let offers = |id: &str| {
+        models["availableModels"].as_array().is_some_and(|a| a.iter().any(|x| x["modelId"].as_str() == Some(id)))
+    };
+    let want = match saved.split_once('[') {
+        Some((base, _)) if parameterized && !offers(saved) => base,
+        _ => saved,
+    };
+    (offers(want) && models["currentModelId"].as_str() != Some(want)).then(|| want.to_owned())
+}
+
+/// What to tell the person when a Cursor session did not start on its saved model. Params don't
+/// count: see `model_to_restore`.
+fn model_not_restored(models: &Value, saved: &str) -> Option<String> {
+    let base = |id: &str| id.split('[').next().unwrap_or_default().to_owned();
+    // Both ids come from outside: the saved one may be synced from another computer.
+    let shown = |id: String| id.chars().filter(|c| !c.is_control()).take(80).collect::<String>();
+    let (saved, current) = (base(saved), base(models["currentModelId"].as_str()?));
+    (saved != current)
+        .then(|| format!("This session could not use the saved model {}. It uses {}.", shown(saved), shown(current)))
+}
+
 /// Select a model through the config option when the agent has one, else `session/set_model`.
 /// Returns the agent's full option list when it sent one back.
 async fn set_model(
@@ -5049,6 +5116,11 @@ pub(crate) mod tests {
     /// `--die-on-cancel` exits then.
     ///
     /// `--can-load` resumes a session instead of starting a new one.
+    ///
+    /// `--cursor-picker` offers models the way Cursor's CLI does: `base[params]` ids, or, to a
+    /// client that advertises `parameterizedModelPicker`, bare ids with their params as options.
+    /// The choice is kept in `cursor.json`, which every run in the folder shares. `--variants-only`
+    /// ignores the capability, as an older CLI does, and `--refuse-model` refuses every model.
     const FAKE_AGENT: &str = r#"
 import json, os, sys, threading
 if "--login" in sys.argv:
@@ -5097,6 +5169,36 @@ def finish(reason="end_turn"):
         send({"jsonrpc": "2.0", "id": i, "result": {"stopReason": reason}})
 def text_of(p):
     return " ".join(b.get("text", "") for b in p.get("prompt") or [] if b.get("type") == "text")
+cursor = "--cursor-picker" in sys.argv
+parameterized = False
+VARIANTS = {"composer-2.5": "composer-2.5[fast=true]",
+            "grok-4.7": "grok-4.7[context=256k,reasoning_effort=high,fast=true]",
+            "auto-smart": "auto-smart[optimize_for=balanced]"}
+FAST = ("fast", "model_config", ("false", "true"))
+PARAMS = {"composer-2.5": [FAST],
+          "grok-4.7": [("context", "model_config", ("256k", "500k")),
+                       ("reasoning_effort", "thought_level", ("low", "medium", "high", "xhigh")), FAST],
+          "auto-smart": [("optimize_for", "model_config", ("intelligence", "balanced", "cost"))]}
+DEFAULTS = {"composer-2.5": {"fast": "true"},
+            "grok-4.7": {"context": "256k", "reasoning_effort": "high", "fast": "true"},
+            "auto-smart": {"optimize_for": "balanced"}}
+def saved_choice():
+    if os.path.exists("cursor.json"):
+        with open("cursor.json") as f:
+            return json.load(f)
+    return {"model": "composer-2.5"}
+def cursor_options():
+    s = saved_choice()
+    model = s["model"]
+    ids = {base: base if parameterized else v for base, v in VARIANTS.items()}
+    out = [{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": ids[model],
+            "options": [{"value": v, "name": v} for v in ids.values()]}]
+    if parameterized:
+        kept = {**DEFAULTS[model], **s.get(model, {})}
+        for key, category, values in PARAMS[model]:
+            out.append({"id": key, "name": key, "category": category, "type": "select", "currentValue": kept[key],
+                        "options": [{"value": v, "name": v} for v in values]})
+    return out
 for line in sys.stdin:
     m = json.loads(line)
     if m.get("method") == "session/cancel":
@@ -5130,7 +5232,11 @@ for line in sys.stdin:
                 while True: time.sleep(60)
             import time
             while True: time.sleep(60)
-        subagents = (((p.get("clientCapabilities") or {}).get("_meta") or {}).get("subagents")) is True
+        caps_meta = (p.get("clientCapabilities") or {}).get("_meta") or {}
+        subagents = caps_meta.get("subagents") is True
+        parameterized = caps_meta.get("parameterizedModelPicker") is True and "--variants-only" not in sys.argv
+        with open("caps.json", "w") as f:
+            json.dump(caps_meta, f)
         methods = [{"id": "browser", "name": "Log in", "description": "Opens a browser"},
                    {"id": "api-key", "name": "API key", "_meta": {"api-key": {"provider": "x"}}}]
         if ((p.get("clientCapabilities") or {}).get("auth") or {}).get("terminal"):
@@ -5150,6 +5256,8 @@ for line in sys.stdin:
     elif meth == "session/new" or (meth == "session/load" and "--can-load" in sys.argv):
         if authed:
             r = {"sessionId": "s1"}
+            if cursor:
+                r["configOptions"] = cursor_options()
             if "--config-options" in sys.argv:
                 r["configOptions"] = [mode_opt("workspace-write" if codex else "bypassPermissions" if "--starts-loose" in sys.argv else "default")]
             if legacy or "--startup-set-model" in sys.argv or "--startup-set-mode" in sys.argv:
@@ -5161,6 +5269,22 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": i, "result": r})
         else:
             err(i, "Authentication required")
+    elif meth == "session/set_config_option" and cursor:
+        key, value = p["configId"], p["value"]
+        with open("received.txt", "a") as f:
+            f.write(key + "=" + value + "\n")
+        offered = [o["value"] for opt in cursor_options() if opt["id"] == key for o in opt["options"]]
+        if value not in offered or (key == "model" and "--refuse-model" in sys.argv):
+            send({"jsonrpc": "2.0", "id": i, "error": {"code": -32602, "message": "Invalid params"}})
+            continue
+        s = saved_choice()
+        if key == "model":
+            s["model"] = value.split("[")[0]
+        else:
+            s.setdefault(s["model"], {})[key] = value
+        with open("cursor.json", "w") as f:
+            json.dump(s, f)
+        send({"jsonrpc": "2.0", "id": i, "result": {"configOptions": cursor_options()}})
     elif meth == "session/set_config_option" and loosened and "--ignore-put-back" in sys.argv:
         pass
     elif meth == "session/set_config_option" and loosened and "--deny-put-back" in sys.argv:
@@ -5229,14 +5353,17 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": i, "error": {"code": -32603,
                   "message": "The model or endpoint is unavailable. error response (HTTP 410)", "data": data}})
             continue
-        if t == "limit-after-tool":
-            # One write, so Patchbay reads the call and the failure together.
+        if t in ("limit-after-tool", "cancel-after-tool"):
+            # One write, so Patchbay reads the call and the prompt response together.
             call = {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1",
                     "update": {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Run"}}}
-            fail = {"jsonrpc": "2.0", "id": i, "error": {"code": -32603, "message": "limited",
-                    "data": {"errorKind": "rate_limit", "resetsAt": 1794449520}}}
+            if t == "cancel-after-tool":
+                response = {"jsonrpc": "2.0", "id": i, "result": {"stopReason": "cancelled"}}
+            else:
+                response = {"jsonrpc": "2.0", "id": i, "error": {"code": -32603, "message": "limited",
+                            "data": {"errorKind": "rate_limit", "resetsAt": 1794449520}}}
             with lock:
-                sys.stdout.write(json.dumps(call) + "\n" + json.dumps(fail) + "\n"); sys.stdout.flush()
+                sys.stdout.write(json.dumps(call) + "\n" + json.dumps(response) + "\n"); sys.stdout.flush()
             continue
         if t == "usage-limit":
             send({"jsonrpc": "2.0", "id": i, "error": {"code": -32603,
@@ -5308,6 +5435,11 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": i, "result": {"outcome": "failed"}})
         elif t == "/review late":
             late = i
+        elif "MUTE" in t:
+            say("steer:mute")
+        elif "TARDY" in t:
+            say("steer:tardy")
+            threading.Timer(4.5, send, [{"jsonrpc": "2.0", "id": i, "result": {"outcome": "failed"}}]).start()
         elif t == "slow":
             say("steer:" + t)
             threading.Timer(0.3, send, [{"jsonrpc": "2.0", "id": i, "result": {"outcome": "injected"}}]).start()
@@ -5329,7 +5461,7 @@ for line in sys.stdin:
         spawn_fake_agent_with(dir, &[], "")
     }
 
-    fn spawn_fake_agent_with(dir: &std::path::Path, flags: &[&str], login_hint: &'static str) -> Option<Fake> {
+    pub(crate) fn spawn_fake_agent_with(dir: &std::path::Path, flags: &[&str], login_hint: &'static str) -> Option<Fake> {
         spawn_fake_agent_ext(dir, flags, login_hint, Default::default())
     }
 
@@ -5617,6 +5749,197 @@ for line in sys.stdin:
         join_within(thread);
     }
 
+    /// A Cursor session against the fake picker: its `SessionReady` model and options, and what
+    /// it was asked to set. `seed` is Cursor's own saved choice before the start.
+    fn cursor_start(
+        dir: &std::path::Path,
+        flags: &[&str],
+        seed: Option<Value>,
+        parameterized_models: bool,
+    ) -> (String, Value, String, Fake) {
+        std::fs::create_dir_all(dir).unwrap();
+        if let Some(seed) = seed {
+            std::fs::write(dir.join("cursor.json"), seed.to_string()).unwrap();
+        }
+        let flags: Vec<&str> = ["--cursor-picker", "--no-methods"].into_iter().chain(flags.iter().copied()).collect();
+        let ext = crate::code::agents::Extensions { parameterized_models, ..Default::default() };
+        let fake = spawn_fake_agent_ext(dir, &flags, "", ext).expect("Python is required for the fake ACP child test");
+        let ready = |e: &CodeEvent| match e {
+            CodeEvent::SessionReady { models, config_options, .. } => {
+                Some((models["currentModelId"].as_str().unwrap_or_default().to_owned(), config_options.clone()))
+            }
+            _ => None,
+        };
+        wait_for(&fake.0, "the session", |evs| evs.iter().any(|e| ready(e).is_some()));
+        let (model, options) = fake.0.lock().unwrap().iter().find_map(ready).unwrap();
+        let received = std::fs::read_to_string(dir.join("received.txt")).unwrap_or_default();
+        (model, options, received, fake)
+    }
+
+    fn option_value<'a>(options: &'a Value, id: &str) -> Option<&'a str> {
+        options.as_array()?.iter().find(|o| o["id"] == id)?["currentValue"].as_str()
+    }
+
+    fn stop_fake((_, tx, thread): Fake) {
+        tx.send(AgentCmd::Shutdown).unwrap();
+        join_within(thread);
+    }
+
+    /// Everything the start said, once the agent is stopped, so a late line is not missed.
+    fn notices_after_stop(fake: Fake) -> Vec<String> {
+        let events = fake.0.clone();
+        stop_fake(fake);
+        errors_and_notices(&events).1
+    }
+
+    #[test]
+    fn the_parameterized_picker_is_advertised_only_when_the_agent_asks_for_it() {
+        for on in [true, false] {
+            let dir = crate::test_support::TestDir::new("pb", "acp-picker-cap");
+            let (.., fake) = cursor_start(&dir, &[], None, on);
+            let caps: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("caps.json")).unwrap()).unwrap();
+            assert_eq!(caps.get("parameterizedModelPicker") == Some(&json!(true)), on, "{caps}");
+            stop_fake(fake);
+        }
+    }
+
+    fn option_ids(options: &Value) -> Vec<&str> {
+        options.as_array().into_iter().flatten().filter_map(|o| o["id"].as_str()).filter(|id| *id != "model").collect()
+    }
+
+    #[test]
+    fn a_model_switch_replaces_the_option_rows() {
+        let dir = crate::test_support::TestDir::new("pb", "acp-picker-switch");
+        let (_, options, _, fake) = cursor_start(&dir, &[], None, true);
+        assert_eq!(option_ids(&options), ["fast"]);
+        for (model, rows) in [("auto-smart", &["optimize_for"][..]), ("grok-4.7", &["context", "reasoning_effort", "fast"])] {
+            let (reply, done) = oneshot::channel();
+            fake.1.send(AgentCmd::SetModel { model_id: model.into(), exclusive: false, reply }).unwrap();
+            done.blocking_recv().unwrap().unwrap();
+            wait_for(&fake.0, "the new rows", |evs| {
+                evs.iter().any(|e| matches!(e, CodeEvent::Config { config_options, .. } if option_ids(config_options) == rows))
+            });
+        }
+        stop_fake(fake);
+    }
+
+    /// Every option the agent returns for a model can be changed, and is still so on resume.
+    #[test]
+    fn a_changed_option_is_kept_on_resume() {
+        for (model, old_id, changes) in [
+            ("composer-2.5", "composer-2.5[fast=true]", &[("fast", "false")][..]),
+            (
+                "grok-4.7",
+                "grok-4.7[context=256k,reasoning_effort=high,fast=true]",
+                &[("context", "500k"), ("reasoning_effort", "low"), ("fast", "false")],
+            ),
+            ("auto-smart", "auto-smart[optimize_for=balanced]", &[("optimize_for", "cost")]),
+        ] {
+            let dir = crate::test_support::TestDir::new("pb", "acp-picker-resume");
+            let (_, options, _, fake) = cursor_start(&dir, &["--can-load"], Some(json!({ "model": model })), true);
+            assert_eq!(option_ids(&options), changes.iter().map(|c| c.0).collect::<Vec<_>>());
+            let mut sent = String::new();
+            for (id, value) in changes {
+                let (reply, done) = oneshot::channel();
+                fake.1.send(AgentCmd::SetConfigOption { config_id: (*id).into(), value: (*value).into(), reply }).unwrap();
+                done.blocking_recv().unwrap().unwrap();
+                sent += &format!("{id}={value}\n");
+            }
+            stop_fake(fake);
+            // The saved id is the variants picker's, from before the switch.
+            let initial = format!("--initial-model={old_id}");
+            let (current, options, received, fake) = cursor_start(&dir, &["--can-load", &initial], None, true);
+            assert_eq!(current, model);
+            for (id, value) in changes {
+                assert_eq!(option_value(&options, id), Some(*value), "{model} {id}");
+            }
+            assert_eq!(received, sent, "resume set nothing");
+            assert_eq!(notices_after_stop(fake), [""; 0]);
+        }
+    }
+
+    /// Ids saved by the variants picker restore their model, on a new session and a resumed one.
+    /// Their params are dropped: the options stay as Cursor has them.
+    #[test]
+    fn an_old_variant_id_restores_its_model_and_leaves_the_options() {
+        for resume in [&[][..], &["--can-load"][..]] {
+            for (saved, other, base, row, kept) in [
+                ("composer-2.5[fast=true]", "grok-4.7", "composer-2.5", "fast", "false"),
+                ("grok-4.7[context=256k,reasoning_effort=high,fast=true]", "composer-2.5", "grok-4.7", "reasoning_effort", "low"),
+                ("auto-smart[optimize_for=balanced]", "composer-2.5", "auto-smart", "optimize_for", "cost"),
+            ] {
+                let dir = crate::test_support::TestDir::new("pb", "acp-picker-old-id");
+                let saved = format!("--initial-model={saved}");
+                let flags: Vec<&str> = resume.iter().copied().chain([saved.as_str()]).collect();
+                let mut seed = json!({ "model": other });
+                seed[base] = json!({ row: kept });
+                let (model, options, received, fake) = cursor_start(&dir, &flags, Some(seed), true);
+                assert_eq!((model.as_str(), option_value(&options, row)), (base, Some(kept)));
+                assert_eq!(received, format!("model={base}\n"), "only the model was set");
+                assert_eq!(notices_after_stop(fake), [""; 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn an_exact_variant_id_still_wins_on_a_cli_without_the_picker() {
+        let dir = crate::test_support::TestDir::new("pb", "acp-picker-exact");
+        let flags = ["--variants-only", "--initial-model=composer-2.5[fast=true]"];
+        let seed = json!({ "model": "grok-4.7" });
+        let (model, _, received, fake) = cursor_start(&dir, &flags, Some(seed), true);
+        assert_eq!(model, "composer-2.5[fast=true]");
+        assert_eq!(received, "model=composer-2.5[fast=true]\n");
+        assert_eq!(notices_after_stop(fake), [""; 0]);
+    }
+
+    #[test]
+    fn a_saved_model_that_cant_be_restored_is_said_once_and_the_agents_model_stays() {
+        let long = format!("--initial-model=a\nb\u{1b}{}[fast=true]", "x".repeat(200));
+        let cut = format!("This session could not use the saved model ab{}. It uses composer-2.5.", "x".repeat(78));
+        // Not offered in any spelling, offered but refused, a bare id on a CLI that has only
+        // variants, and an id that is not fit to show as it is.
+        for (flags, uses, asked, said) in [
+            (
+                &["--initial-model=gone-1[fast=true]"][..],
+                "composer-2.5",
+                "",
+                "This session could not use the saved model gone-1. It uses composer-2.5.",
+            ),
+            (
+                &["--refuse-model", "--initial-model=grok-4.7[effort=high]"],
+                "composer-2.5",
+                "model=grok-4.7\n",
+                "This session could not use the saved model grok-4.7. It uses composer-2.5.",
+            ),
+            (
+                &["--variants-only", "--initial-model=grok-4.7"],
+                "composer-2.5[fast=true]",
+                "",
+                "This session could not use the saved model grok-4.7. It uses composer-2.5.",
+            ),
+            (&[long.as_str()], "composer-2.5", "", cut.as_str()),
+        ] {
+            let dir = crate::test_support::TestDir::new("pb", "acp-picker-gone");
+            let (model, _, received, fake) = cursor_start(&dir, flags, None, true);
+            assert_eq!((model.as_str(), received.as_str()), (uses, asked));
+            let events = fake.0.clone();
+            assert_eq!(notices_after_stop(fake), [said]);
+            // A window takes anything before `SessionReady` for a replay of the conversation and
+            // drops the saved turns: see scripts/restoreNotice.selftest.mjs.
+            let at = |what: fn(&CodeEvent) -> bool| events.lock().unwrap().iter().position(what).unwrap();
+            let ready = at(|e| matches!(e, CodeEvent::SessionReady { .. }));
+            assert!(ready < at(|e| matches!(e, CodeEvent::Notice { .. })), "{:?}", events.lock().unwrap());
+        }
+    }
+
+    /// Other agents keep their own ids, brackets included, and start as they did.
+    #[test]
+    fn only_cursor_sessions_say_a_saved_model_was_not_restored() {
+        let dir = crate::test_support::TestDir::new("pb", "acp-picker-other");
+        let (.., fake) = cursor_start(&dir, &["--initial-model=gone-1"], None, false);
+        assert_eq!(notices_after_stop(fake), [""; 0]);
+    }
+
     fn spawn_fake_agent_run(
         dir: &std::path::Path,
         flags: &[&str],
@@ -5648,7 +5971,10 @@ for line in sys.stdin:
                 env_remove: Vec::new(),
                 ext,
                 session_meta: json!({}),
-                initial_model: flags.contains(&"--startup-set-model").then(|| "m2".to_owned()),
+                initial_model: flags
+                    .iter()
+                    .find_map(|f| f.strip_prefix("--initial-model=").map(str::to_owned))
+                    .or_else(|| flags.contains(&"--startup-set-model").then(|| "m2".to_owned())),
                 login_hint,
                 approvals,
                 native: None,
@@ -7234,9 +7560,8 @@ for line in sys.stdin:
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The same with a steer waiting for the running turn to take it.
     #[test]
-    fn an_exclusive_model_switch_is_refused_while_a_steer_waits() {
+    fn an_exclusive_model_switch_is_allowed_once_steers_are_answered_and_the_turn_ends() {
         let dir = crate::test_support::TestDir::new("pb", "exclusive-steer");
         let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering", "--legacy-config"], "") else {
             eprintln!("skipped: no python");
@@ -7245,9 +7570,76 @@ for line in sys.stdin:
         ready(&events);
         assert_eq!(prompt(&tx, "hold"), Delivery::Sent);
         assert_eq!(prompt(&tx, "also this"), Delivery::Steered);
+        assert_eq!(exclusive_switch_refusal(&tx).as_deref(), Some(crate::chatgpt_fence::BUSY));
+        assert_eq!(prompt(&tx, "release"), Delivery::Steered);
+        wait_for(&events, "the turn's end", |evs| evs.iter().any(prompt_done));
+        assert_eq!(exclusive_switch_refusal(&tx), None);
+        tx.send(AgentCmd::Shutdown).unwrap();
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The reply to a prompt, or `None` if none came in `secs`.
+    fn steer_within(tx: &tokio::sync::mpsc::UnboundedSender<AgentCmd>, text: &str, secs: u64) -> Option<Delivery> {
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        let msg = UserMessage { id: text.into(), blocks: vec![json!({ "type": "text", "text": text })], text: text.into(), origin: "me".into(), attachments: json!([]) };
+        tx.send(AgentCmd::Prompt { msg, force: false, reply: Some(reply) }).unwrap();
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < Duration::from_secs(secs) {
+            if let Ok(r) = rx.try_recv() {
+                return Some(r.unwrap());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    fn exclusive_switch_refusal(tx: &tokio::sync::mpsc::UnboundedSender<AgentCmd>) -> Option<String> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         tx.send(AgentCmd::SetModel { model_id: "m2".into(), exclusive: true, reply }).unwrap();
-        assert_eq!(rx.blocking_recv().unwrap().unwrap_err().to_string(), crate::chatgpt_fence::BUSY);
+        rx.blocking_recv().unwrap().err().map(|e| e.to_string())
+    }
+
+    /// pb-20261225-67: an agent that never answers a steer does not keep the sender waiting, and a switch to a
+    /// ChatGPT sign-in stays refused, also after the turn, while that steer may still be answered.
+    #[test]
+    fn a_steer_never_answered_does_not_keep_the_sender_waiting() {
+        let dir = crate::test_support::TestDir::new("pb", "steer-mute");
+        let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering", "--legacy-config"], "") else {
+            eprintln!("skipped: no python");
+            return;
+        };
+        ready(&events);
+        assert_eq!(prompt(&tx, "hold"), Delivery::Sent);
+        assert_eq!(steer_within(&tx, "MUTE", 10), Some(Delivery::Steered));
+        assert_eq!(exclusive_switch_refusal(&tx).as_deref(), Some(crate::chatgpt_fence::BUSY));
+        assert_eq!(steer_within(&tx, "release", 10), Some(Delivery::Steered), "the next prompt goes through");
+        wait_for(&events, "the turn's end", |evs| evs.iter().any(prompt_done));
+        assert_eq!(exclusive_switch_refusal(&tx).as_deref(), Some(crate::chatgpt_fence::BUSY), "the steer is still out");
+        no_errors(&events);
+        tx.send(AgentCmd::Shutdown).unwrap();
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A refusal that comes after the sender was answered still queues the message, behind the running turn.
+    #[test]
+    fn a_late_steer_refusal_still_queues_the_message() {
+        let dir = crate::test_support::TestDir::new("pb", "steer-tardy");
+        let Some((events, tx, thread)) = spawn_fake_agent_with(&dir, &["--no-methods", "--steering", "--legacy-config"], "") else {
+            eprintln!("skipped: no python");
+            return;
+        };
+        ready(&events);
+        assert_eq!(prompt(&tx, "hold"), Delivery::Sent);
+        assert_eq!(steer_within(&tx, "TARDY", 4), Some(Delivery::Steered));
+        wait_for(&events, "the late refusal", |evs| evs.iter().any(|e| matches!(e, CodeEvent::UserPrompt { delivery: Delivery::Queued, .. })));
+        assert_eq!(events.lock().unwrap().iter().filter(|e| prompt_done(e)).count(), 0, "one turn, still running");
+        assert_eq!(prompt(&tx, "release"), Delivery::Steered);
+        wait_for(&events, "two turns", |evs| evs.iter().filter(|e| prompt_done(e)).count() == 2);
+        assert_eq!(agent_heard(&events, 4), ["prompt:hold", "steer:tardy", "steer:release", "prompt:TARDY"]);
+        assert_eq!(exclusive_switch_refusal(&tx), None);
+        no_errors(&events);
         tx.send(AgentCmd::Shutdown).unwrap();
         thread.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
@@ -8336,6 +8728,25 @@ for line in sys.stdin:
         let ended = ended_turn(&events);
         assert_eq!(ended.tool_calls, 1);
         assert!(!crate::turn_failure::may_rewake(&ended.failure.unwrap(), ended.tool_calls));
+        tx.send(AgentCmd::Shutdown).unwrap();
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_tool_call_right_before_cancellation_is_counted() {
+        let dir = crate::test_support::TestDir::new("pb", "canceltool");
+        let (events, tx, thread) =
+            spawn_fake_agent_with(&dir, &["--no-methods"], "").expect("python for the fake agent");
+        wait_for(&events, "sessionReady", |evs| {
+            evs.iter()
+                .any(|e| matches!(e, CodeEvent::SessionReady { .. }))
+        });
+        send_prompt(&tx, "cancel-after-tool");
+        wait_for(&events, "promptDone", |evs| evs.iter().any(prompt_done));
+        let ended = ended_turn(&events);
+        assert_eq!(ended.outcome, "cancelled");
+        assert_eq!(ended.tool_calls, 1);
         tx.send(AgentCmd::Shutdown).unwrap();
         thread.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);

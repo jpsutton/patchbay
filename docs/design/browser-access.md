@@ -39,7 +39,7 @@ A later door remains open: thin-remote browsers that join the mesh like phones. 
 
 - **Listen on** mirrors Mesh policy: default private + VPN addresses; wildcards such as `0.0.0.0` never bind a public IP. Unlike Mesh, a public IP is refused even when typed in full.
 - Default port **4420** (shared with today’s share server). Clear error if the port is taken.
-- **VPN only** (for example an iPad on ZeroTier): enter this computer's VPN address and port under **Listen on**, such as `10.147.17.2:4420`, before turning Browser access on. The full UI is then served on that address only. While the VPN is down the page says the address is missing; it works again once the VPN is back.
+- **VPN only** (for example an iPad on ZeroTier): enter this computer's VPN address and port under **Listen on**, such as `10.147.17.2:4420`, before turning Browser access on. The full UI is then served on that address only. If the VPN is already down at start, Browser access in Settings reports that it couldn't listen on the address and keeps retrying. If the VPN drops after startup, Settings reports that the address is missing, and browsers can connect again once the VPN returns.
 - **Plain HTTP** allowed on private/VPN in v1, with an in-UI warning that a device credential is full control of that host. Reverse-proxy HTTPS remains docs/advanced.
 
 ## 4. Pairing and devices

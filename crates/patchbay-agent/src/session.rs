@@ -517,10 +517,12 @@ impl Session {
         if p.is_absolute() { p.into_owned() } else { self.cwd.join(p) }
     }
 
-    /// Show the stored conversation to the client: what `session/load` replays.
+    /// Show the stored conversation to the client: what `session/load` replays. Each update is
+    /// marked, so a window that already read the same turns from the session file can skip it.
     pub fn replay(&self, entries: &[Entry]) {
         for e in &effective(entries) {
-            for u in entry_updates(e) {
+            for mut u in entry_updates(e) {
+                u["_meta"]["sessionLoadReplay"] = json!(true);
                 self.update(u);
             }
         }
@@ -876,6 +878,34 @@ mod tests {
             assert!(!s.may_read(&cwd.join("link/../stolen.txt")), "symlink + .. escaped the cwd");
             assert!(!s.may_read(&cwd.join("link/secret.txt")));
         }
+    }
+
+    /// Only the stored turns are marked as a replay: a note made while the session loads (a hook's,
+    /// an MCP server that is down) is not in the session file, so a window must not skip it.
+    #[tokio::test]
+    async fn a_replay_is_marked_and_a_note_made_while_loading_is_not() {
+        let base = crate::test_dir::TestDir::new("replay-mark");
+        // Its own notifications come back to it.
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, mut incoming) = crate::rpc::connect(a, b);
+        let host = Arc::new(TestHost { data: base.join("data") });
+        let s = Session::new("replay-mark".into(), base.to_path_buf(), host, peer, "pb-mock".into(), Mode::Default);
+        let call = json!({"sessionUpdate": "tool_call", "toolCallId": "t", "_meta": {"timing": {"run_ms": 1}}});
+        let entries = [Entry::Msg { m: Message::user("hello") }, Entry::Tool { call }];
+        s.replay(&entries);
+        s.hook_notes(&["a hook failed".into()]);
+        let mut sent = Vec::new();
+        while sent.len() < 3 {
+            if let Some(crate::rpc::Incoming::Notification { mut params, .. }) = incoming.recv().await {
+                sent.push(params["update"].take());
+            }
+        }
+        assert_eq!(sent[0]["_meta"]["sessionLoadReplay"], true, "{sent:?}");
+        assert_eq!(sent[1]["_meta"], json!({"timing": {"run_ms": 1}, "sessionLoadReplay": true}), "{sent:?}");
+        assert_eq!(sent[2]["sessionUpdate"], "agent_thought_chunk");
+        assert!(sent[2]["_meta"].is_null(), "{sent:?}");
+        // The page a window reads from the file is the same, without the mark.
+        assert!(entries.iter().flat_map(entry_updates).all(|u| u["_meta"]["sessionLoadReplay"].is_null()));
     }
 
     /// Pb-20261201-06: the file tools refuse Patchbay's own data files, however the path is spelled,

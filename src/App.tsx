@@ -16,9 +16,9 @@ import {
   type Preferences,
   type Provider,
 } from "./lib/ipc";
-import { codeEventArrived, remoteHost, resyncRemoteCode, useStore, type Mode } from "./lib/store";
+import { codeEventArrived, hideNarrowSidebar, remoteHost, resyncRemoteCode, useStore, type Mode } from "./lib/store";
 import { goBack, goForward, resetHistory, useHistory } from "./lib/history";
-import { isRemoteApp, isWeb, opensWindows } from "./lib/platform";
+import { isRemoteApp, isWeb, NARROW_WEB, opensWindows } from "./lib/platform";
 import { hasUsage } from "./lib/sessionUsage";
 import { liveNeedsYou } from "./lib/sessionLive";
 import { initZoom, zoomIn, zoomOut, zoomReset } from "./lib/zoom";
@@ -81,9 +81,6 @@ const SIDEBAR_MAX = 520;
 
 const loadSidebarWidth = () => loadWidth(SIDEBAR_WIDTH_KEY, SIDEBAR_DEFAULT, SIDEBAR_MIN, SIDEBAR_MAX);
 
-/** Below this width a browser window (an iPad's Split View or Slide Over) has no room for a chat beside the sidebar. */
-const NARROW_WEB = "(max-width: 499px)";
-
 /** In a narrow browser window the sidebar starts hidden and hides again once it opened something. */
 function useNarrowSidebar() {
   const chat = useStore((s) => s.activeConversationId);
@@ -106,9 +103,7 @@ function useNarrowSidebar() {
     narrow.addEventListener("change", apply);
     return () => narrow.removeEventListener("change", apply);
   }, []);
-  useEffect(() => {
-    if (isWeb() && matchMedia(NARROW_WEB).matches) useStore.setState({ sidebarCollapsed: true });
-  }, [chat, code]);
+  useEffect(hideNarrowSidebar, [chat, code]);
 }
 
 /** New chat, or in Code a new session in the current folder (a folder picker when there is none). */
@@ -117,6 +112,7 @@ function newThing() {
   if (st.mode === "chat") {
     st.selectConversation(null);
     st.setGbotPickerOpen(false);
+    hideNarrowSidebar();
     focusComposer();
     return;
   }
@@ -243,6 +239,7 @@ function ConversationItem({ c }: { c: Conversation }) {
           await refreshConversations();
         }
         selectConversation(c.id);
+        hideNarrowSidebar();
       }}
       menu={(rename) => chatActions(c, { rename, desktop: true })}
       onTogglePin={async () => {
@@ -495,9 +492,7 @@ function AppMenu() {
             keys={useStore.getState().mode === "chat" ? "Mod+N" : undefined}
             onClick={run(() => {
               st.setMode("chat");
-              st.selectConversation(null);
-              st.setGbotPickerOpen(false);
-              focusComposer();
+              newThing();
             })}
           />
           {!isRemoteApp() && !isWeb() && (

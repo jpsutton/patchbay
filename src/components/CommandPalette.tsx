@@ -1,14 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type CodeSearchHit, type SearchHit } from "../lib/ipc";
 import { openDeepLinkSession } from "../lib/deepLink";
-import { useStore } from "../lib/store";
+import { hideNarrowSidebar, useStore } from "../lib/store";
 import { fmtTime, matchesQuery } from "../lib/format";
 import { focusSidebarSearch, keyLabel } from "../lib/shortcuts";
 import { isRemoteApp, isWeb, opensWindows } from "../lib/platform";
 import { checkForUpdatesNow } from "../lib/update";
 import { SearchIcon } from "./icons";
 
-type Item = { key: string; section: string; label: string; detail?: string; snippet?: string; run: () => void };
+/** `opens`: the item opens something to look at, so choosing it hides the narrow browser sidebar. */
+type Item = { key: string; section: string; label: string; detail?: string; snippet?: string; opens?: boolean; run: () => void };
 
 /** "\u0001match\u0002" markers from FTS5 snippets -> highlighted spans. */
 function Snippet({ text }: { text: string }) {
@@ -97,7 +98,7 @@ export function CommandPalette() {
   const items = useMemo<Item[]>(() => {
     const st = useStore.getState();
     const actions: Item[] = [
-      { key: "a-new", section: "Actions", label: "New chat", detail: keyLabel("Mod+N"), run: () => { st.setMode("chat"); st.selectConversation(null); } },
+      { key: "a-new", section: "Actions", label: "New chat", detail: keyLabel("Mod+N"), opens: true, run: () => { st.setMode("chat"); st.selectConversation(null); } },
       ...(!isRemoteApp() && !isWeb() ? [{ key: "a-gbot", section: "Actions", label: "New Grok Bot chat…", run: () => { st.setMode("chat"); st.selectConversation(null); st.setGbotPickerOpen(true); } }] : []),
       ...(opensWindows() ? [{ key: "a-window", section: "Actions", label: "New window", detail: keyLabel("Mod+Shift+N"), run: () => { api.newWindow(); } }] : []),
       { key: "a-folder", section: "Actions", label: "New Code session…", run: () => useStore.getState().setNewSessionOpen(true) },
@@ -129,6 +130,7 @@ export function CommandPalette() {
       .map((c) => ({
         key: `c-${c.id}`,
         section: "Chats",
+        opens: true,
         label: c.title,
         detail: fmtTime(c.updatedAt),
         run: () => {
@@ -142,6 +144,7 @@ export function CommandPalette() {
       .map((s) => ({
         key: `s-${s.id}`,
         section: "Code sessions",
+        opens: true,
         label: s.title,
         detail: s.cwd,
         run: () => {
@@ -152,6 +155,7 @@ export function CommandPalette() {
     const messages: Item[] = hits.map((h) => ({
       key: `m-${h.messageId}`,
       section: "Messages",
+      opens: true,
       label: h.conversationTitle,
       detail: `${h.role === "user" ? "You" : "Reply"} · ${fmtTime(h.createdAt)}`,
       snippet: h.snippet,
@@ -166,6 +170,7 @@ export function CommandPalette() {
     const transcripts: Item[] = codeHits.map((h) => ({
       key: `t-${h.sessionId}`,
       section: "In Code sessions",
+      opens: true,
       label: h.title,
       detail: fmtTime(h.updatedAt),
       snippet: h.snippet,
@@ -194,6 +199,7 @@ export function CommandPalette() {
   const pick = (it: Item | undefined) => {
     if (!it) return;
     close();
+    if (it.opens) hideNarrowSidebar();
     it.run();
   };
 

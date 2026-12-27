@@ -26,7 +26,7 @@ const fakes = {
       prefs: { terminalFontSize: 13, terminalLocalEcho: "off" }, panes: [], setToast() {},
       startAgent: (id) => globalThis.__t.started(id),
     }) };`,
-  [resolve(src, "lib/clipboard")]: "export const copyText = async () => {}; export const pasteText = async () => '';",
+  [resolve(src, "lib/clipboard")]: "export const copyText = async () => {}; export const browserCopy = copyText; export const pasteText = async () => '';",
   [resolve(src, "components/ItemMenu")]: "export const ContextMenu = () => null;",
 };
 const ENTRY = resolve(here, "signInCard.entry.js"); // virtual

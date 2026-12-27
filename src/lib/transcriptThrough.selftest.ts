@@ -50,4 +50,10 @@ assert(/info\.through[\s\S]*through\.s === info\.through\.s[\s\S]*through\.n ===
 const replay = between("// The host marks each replayed event with its point", "// A replayed");
 assert(replay.includes("_pt"), "a replay is applied with the points the host marked its events with");
 
+// pb-20261225-68: with the session file's page on screen, the agent's replay of that file is
+// skipped before the reducer sees it, and only what the agent marked as a replay.
+assert(/_meta\?\.sessionLoadReplay === true/.test(between("function isLoadReplay(", "function stepCodeEvent(")), "a replay is told by the agent's mark");
+assert(between("function stepCodeEvent(", "switch (e.type)").includes("if (s.fileHistory && isLoadReplay(e)) return s;"), "a marked replay is skipped over a file page");
+assert(attachRun.includes("fileHistory: true,"), "an attach with a file page says so");
+
 console.log("transcriptThrough selftest ok");

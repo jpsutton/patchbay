@@ -244,9 +244,11 @@ async fn deliver_held(state: &AppState, row: &Held, now: i64) -> Result<code::ac
     }
     let since = local_time(row.held_at / 1000).map(|t| t.format("%Y-%m-%d %H:%M %:z").to_string()).unwrap_or_default();
     let text = format!("{}{HELD_LINE}{since}, because this session was at its usage limit.)", row.body);
-    start_and_prompt(state, &title, &row.source_node, &row.source, &target, &text, &row.id)
-        .await
-        .map_err(|e| Failed(agent_messaging::notice_failure_kind(&e)))
+    start_and_prompt(state, &title, &row.source_node, &row.source, &target, &text, &row.id).await.map_err(|e| {
+        // The session is busy taking another message, or cannot be started yet: no failed attempt, a later
+        // tick tries again.
+        if [crate::STILL_TAKING, crate::STILL_STARTING].contains(&e.to_string().as_str()) { Wait } else { Failed(agent_messaging::notice_failure_kind(&e)) }
+    })
 }
 
 /// Deliver one waiting message. It is taken first, so nothing else delivers or cancels it meanwhile.
@@ -374,12 +376,14 @@ fn due_continues(state: &AppState, prefs: &prefs::Preferences, guard: Guard, now
             s.archived_at.is_none()
                 && hosted_here(state, s)
                 && !state.code.is_busy(&id)
-                && !state.code.is_moving(&id)
                 && (matches!(guard, Guard::Plan) || on_cursor_session(state, &id))
         }) else {
             changed |= sessions.cancel_resume(&id);
             continue;
         };
+        if state.code.is_moving(&id) {
+            continue;
+        }
         // Another of its windows may still hold, or the reset moved.
         match limited_at_reset(state, prefs, &s, now) {
             None => due.push(s),
@@ -468,6 +472,16 @@ pub(crate) fn reset_tick(state: &AppState, now: i64) -> Vec<tokio::task::JoinHan
                 Start::Continue(guard, s) => {
                     if let Err(e) = continue_session(&state, guard, &s, now).await {
                         tracing::warn!("usage limit: resuming {}: {e:#}", s.id);
+                        if let Ok(Some(current)) = state.db.get_code_session(&s.id)
+                            && current.archived_at.is_none()
+                            && hosted_here(&state, &current)
+                        {
+                            crate::emit_notice(
+                                &state,
+                                &s.id,
+                                "The usage limit has reset, but Patchbay could not continue this session. Send a message to continue.".into(),
+                            );
+                        }
                     }
                 }
             }

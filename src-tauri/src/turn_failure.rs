@@ -148,6 +148,13 @@ impl TurnTracker {
                     });
                 }
             }
+            // Back in the queue after a steer: it waits for a turn of its own, so this one's end
+            // must not tell its sender that it failed.
+            CodeEvent::UserPrompt { prompt_id, delivery: Delivery::Queued, .. } => {
+                if let Some(t) = open.get_mut(session) {
+                    t.messages.retain(|m| m.id != *prompt_id);
+                }
+            }
             CodeEvent::Update { update } if update["sessionUpdate"] == "tool_call" => {
                 if let Some(t) = open.get_mut(session) {
                     t.tool_calls += 1;
@@ -534,6 +541,25 @@ mod tests {
         assert_eq!(e.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["m2"]);
         // A steered message with no running turn joins nothing.
         assert!(t.observe("other", &prompt("m9", ORIGIN, Delivery::Steered)).steered.is_none());
+    }
+
+    /// A steer the agent refused, or one a forced send cut off, goes back to the queue: the turn it
+    /// had joined no longer answers for it, and its own turn does.
+    #[test]
+    fn a_steered_message_back_in_the_queue_leaves_the_turn() {
+        let t = TurnTracker::default();
+        t.observe("tgt", &prompt("m1", ORIGIN, Delivery::Sent));
+        t.observe("tgt", &prompt("m2", ORIGIN, Delivery::Steered));
+        t.observe("other", &prompt("m2", ORIGIN, Delivery::Queued));
+        t.observe("tgt", &prompt("m3", ORIGIN, Delivery::Steered));
+        t.observe("tgt", &prompt("m2", ORIGIN, Delivery::Queued));
+        t.observe("tgt", &failed("m1", "auth_required", None));
+        let e = t.observe("tgt", &done("error")).ended.unwrap();
+        assert_eq!(e.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["m1", "m3"]);
+        t.observe("tgt", &prompt("m2", ORIGIN, Delivery::Sent));
+        t.observe("tgt", &failed("m2", "auth_required", None));
+        let e = t.observe("tgt", &done("error")).ended.unwrap();
+        assert_eq!(e.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["m2"]);
     }
 
     #[test]

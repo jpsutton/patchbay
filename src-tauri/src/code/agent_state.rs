@@ -69,18 +69,14 @@ fn native_import(home: &Path, old_cwd: &str, new_cwd: &str, session_id: &str, ar
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes)?;
         if old_cwd != new_cwd {
-            // Line by line: one that a cut-off write left as invalid UTF-8 moves as it is.
-            let moved = bytes.split_inclusive(|b| *b == b'\n').flat_map(|l| match std::str::from_utf8(l) {
-                Ok(t) => rewrite(t, old_cwd, new_cwd).into_bytes(),
-                Err(_) => l.to_vec(),
-            });
-            bytes = moved.collect();
+            bytes = rewrite_lines(&bytes, old_cwd, new_cwd);
         }
         let path = native_path(home, session_id);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
+        // Owner-only, like a session file the agent makes itself: it holds the whole conversation.
+        crate::owner_file::write_atomic(&path, &bytes).with_context(|| format!("write {}", path.display()))?;
         return Ok(true);
     }
     Ok(false)
@@ -123,14 +119,23 @@ fn grok_import(grok_home: &Path, old_cwd: &str, new_cwd: &str, session_id: &str,
         let Some(file) = name.file_name() else { continue };
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes)?;
-        if old_cwd != new_cwd
-            && let Ok(text) = String::from_utf8(bytes.clone())
-        {
-            bytes = rewrite(&text, old_cwd, new_cwd).into_bytes();
+        // Of the files that are not UTF-8 only a `.jsonl` is text with a broken line; any other is binary.
+        let text = Path::new(file).extension().is_some_and(|e| e == "jsonl") || std::str::from_utf8(&bytes).is_ok();
+        if old_cwd != new_cwd && text {
+            bytes = rewrite_lines(&bytes, old_cwd, new_cwd);
         }
         std::fs::write(dir.join(file), bytes).with_context(|| format!("write {}", file.to_string_lossy()))?;
     }
     Ok(true)
+}
+
+/// `rewrite`, line by line: one that a cut-off write left as invalid UTF-8 moves as it is.
+fn rewrite_lines(bytes: &[u8], old: &str, new: &str) -> Vec<u8> {
+    let moved = bytes.split_inclusive(|b| *b == b'\n').flat_map(|l| match std::str::from_utf8(l) {
+        Ok(t) => rewrite(t, old, new).into_bytes(),
+        Err(_) => l.to_vec(),
+    });
+    moved.collect()
 }
 
 /// Replace the old project path with the new one, both plain and JSON-escaped (Windows paths).
@@ -187,6 +192,27 @@ mod tests {
         assert!(import(&b, "patchbay", "/home/x/proj", "/srv/proj", "s1", &tar).unwrap());
         let want = b"{\"cwd\":\"/srv/proj\"}\n{\"torn\":\"caf\xc3\n{\"cwd\":\"/srv/proj\"}\n";
         assert_eq!(std::fs::read(native_path(&b, "s1")).unwrap(), want);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(native_path(&b, "s1")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn a_grok_file_with_a_torn_character_still_gets_the_new_path() {
+        let base = crate::test_support::TestDir::new("pb", "agent-torn-grok");
+        let (a, b) = (base.join("a"), base.join("b"));
+        let dir = session_dir(&a, "/home/x/proj", "s1").unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("chat_history.jsonl"), b"{\"torn\":\"caf\xc3\n{\"cwd\":\"/home/x/proj\"}\n").unwrap();
+        let binary = b"\xff\n/home/x/proj\n";
+        std::fs::write(dir.join("state.bin"), binary).unwrap();
+        let tar = grok_export(&a, "/home/x/proj", "s1", &LiveDatabases::default()).unwrap().unwrap();
+        assert!(grok_import(&b, "/home/x/proj", "/srv/proj", "s1", &tar).unwrap());
+        let got = session_dir(&b, "/srv/proj", "s1").unwrap();
+        assert_eq!(std::fs::read(got.join("state.bin")).unwrap(), binary, "a binary file is left alone");
+        assert_eq!(std::fs::read(got.join("chat_history.jsonl")).unwrap(), b"{\"torn\":\"caf\xc3\n{\"cwd\":\"/srv/proj\"}\n");
     }
 
     /// A session file that is a live database under another name is refused, for each agent. An ordinary hard

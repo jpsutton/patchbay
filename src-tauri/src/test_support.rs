@@ -68,6 +68,31 @@ pub async fn error_server(status: u16, body: &'static str) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
+/// A loopback provider whose test supplies a response for each request body.
+pub async fn provider_server(
+    respond: impl Fn(axum::body::Bytes) -> (u16, &'static str, &'static str)
+    + Clone
+    + Send
+    + Sync
+    + 'static,
+) -> String {
+    use axum::{Router, body::Bytes, extract::DefaultBodyLimit, http::StatusCode};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = Router::new()
+        .fallback(move |body: Bytes| async move {
+            let (status, mime, body) = respond(body);
+            (
+                StatusCode::from_u16(status).unwrap(),
+                [("content-type", mime)],
+                body,
+            )
+        })
+        .layer(DefaultBodyLimit::disable());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://127.0.0.1:{port}")
+}
+
 /// What a test sees of the debug flag: `Some` when this process runs with it on. The flag is read
 /// once per process, so a test of the flag-on text re-runs itself with [`run_this_test`].
 pub fn error_bodies_debug_on() -> bool {

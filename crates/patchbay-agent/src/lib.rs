@@ -38,6 +38,7 @@ pub mod preview;
 mod test_dir;
 pub mod proc;
 pub use agent::serve;
+pub use compact::{drop_media, evict_old_images, strip_reasoning};
 pub use history::{HistoryWindow, history_window};
 pub use store::sessions_dir;
 #[cfg(windows)]

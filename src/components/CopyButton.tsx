@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { CheckIcon } from "./icons";
+import { browserCopy } from "../lib/clipboard";
 import { errorText } from "../lib/ipc";
 import { isRemoteApp } from "../lib/platform";
 import { useStore } from "../lib/store";
@@ -14,7 +15,7 @@ export function copyFailed(text: string, e: unknown) {
 /** Copy to the clipboard; when that is refused, offers the text (`copyFailed`) and resolves false. */
 export async function copyText(text: string): Promise<boolean> {
   try {
-    await navigator.clipboard.writeText(text);
+    await browserCopy(text);
     return true;
   } catch (e) {
     copyFailed(text, e);

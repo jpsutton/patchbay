@@ -101,22 +101,32 @@ async fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
     }
 }
 
-/// The safety bound for a phone's join, not the condition: one attempt may spend 8 s dialing, a 15 s handshake
-/// step and 10 s for the gateway's Hello (`DIAL_TIMEOUT`, `STEP_TIMEOUT`, `HELLO_TIMEOUT`), and a machine running
-/// a whole suite in parallel can stretch every one of them. The real signal is the phone's own state (see
-/// `until_join`), so this only ends a wait nothing else will.
+/// The safety bound for a join, not the condition: one phone attempt may spend 8 s dialing, a 15 s handshake step
+/// and 10 s for the gateway's Hello (`DIAL_TIMEOUT`, `STEP_TIMEOUT`, `HELLO_TIMEOUT`), a computer's dial alone 10 s
+/// (and it dials again by itself), and a machine running a whole suite in parallel can stretch every one of them.
+/// The real signal is the joiner's own state (see `wait_join`), so this only ends a wait nothing else will.
 const JOIN_WAIT: Duration = Duration::from_secs(120);
 
-/// Like `until`, for a phone's join: waits `JOIN_WAIT`, and a join the phone reports as FAILED or REJECTED ends the
-/// wait at once with the phone's own error (it never retries one by itself), instead of a bare timeout.
-async fn until_join(what: &str, p: &Phone, mut f: impl FnMut() -> bool) {
+/// `until` for a phone's join: see `wait_join`.
+async fn until_join(what: &str, p: &Phone, f: impl FnMut() -> bool) {
+    wait_join(what, || p.client.status(), f).await;
+}
+
+/// `until` for a computer's join (its request, then its membership): see `wait_join`.
+async fn until_node_join(what: &str, n: &Node, f: impl FnMut() -> bool) {
+    wait_join(what, || n.state.mesh.status(), f).await;
+}
+
+/// Waits up to `JOIN_WAIT`, and a join the joiner reports as FAILED or REJECTED ends the wait at once with the
+/// joiner's own error (it never retries one by itself), instead of a bare timeout.
+async fn wait_join(what: &str, joiner: impl Fn() -> Value, mut f: impl FnMut() -> bool) {
     let t0 = std::time::Instant::now();
     while !f() {
-        let st = p.client.status();
+        let st = joiner();
         let status = st["joining"]["status"].as_str().unwrap_or("");
         assert!(status != "failed", "the join failed while waiting for {what}: {}", st["joining"]["error"]);
         assert!(status != "rejected", "the join was rejected while waiting for {what}: {}", st["joining"]["error"]);
-        assert!(t0.elapsed() < JOIN_WAIT, "timed out waiting for {what} (the phone says: {})", st["joining"]);
+        assert!(t0.elapsed() < JOIN_WAIT, "timed out waiting for {what} (the joiner says: {})", st["joining"]);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -162,9 +172,9 @@ async fn link(a: &Node, b: &Node) {
     b.state.mesh.start();
     until("B's listener", 5, || b.state.mesh.bound_port().is_some()).await;
     b.state.mesh.join(&url, PASS, "b").unwrap();
-    until("join request", 10, || !a.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
+    until_node_join("join request", b, || !a.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
     a.state.mesh.approve(b.state.mesh.node_id()).await.unwrap();
-    until("membership", 10, || b.state.mesh.is_member()).await;
+    until_node_join("membership", b, || b.state.mesh.is_member()).await;
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -189,6 +199,139 @@ fn repo(dir: &Path) {
 
 fn host_of(n: &Node, id: &str) -> Option<String> {
     n.state.db.get_code_session(id).unwrap().and_then(|s| s.host_node)
+}
+
+fn move_session(n: &Node, folder: &str) -> String {
+    n.state.db.create_code_session(&n.dir.join(folder).to_string_lossy(), None, "codex", "default").unwrap().id
+}
+
+async fn move_rpc(n: &Node, method: &str, params: Value) -> anyhow::Result<Value> {
+    mesh::RpcHandler::call(&MeshRpc { state: n.state.clone() }, "peer".into(), method.into(), params).await
+}
+
+#[tokio::test]
+async fn long_packaging_blocks_until_success_then_gets_a_fresh_deadline() {
+    let n = node("long-packaging");
+    std::fs::create_dir(n.dir.join("work")).unwrap();
+    let id = move_session(&n, "work");
+    let mut agent = n.state.code.attach_test_agent(&id);
+    let mut package = std::pin::pin!(package_local(&n.state, &id, "handoff", Vec::new()));
+    let reply = tokio::select! {
+        result = &mut package => panic!("packaging returned before the drain: {result:?}"),
+        cmd = agent.recv() => match cmd {
+            Some(code::acp::AgentCmd::DrainQueuedAgent { reply }) => reply,
+            _ => panic!("the queue was not asked for first"),
+        },
+    };
+
+    n.state.code.age_move(&id, Duration::from_secs(16 * 60));
+    assert!(n.state.code.is_moving(&id));
+    let overlap = package_local(&n.state, &id, "handoff", Vec::new()).await.unwrap_err();
+    assert_eq!(overlap.to_string(), "this session is being moved to another computer");
+    reply.send(Vec::new()).unwrap();
+    package.await.unwrap();
+    assert!(n.state.code.is_moving(&id));
+    n.state.code.age_move(&id, Duration::from_secs(16 * 60));
+    assert!(!n.state.code.is_moving(&id));
+}
+
+#[tokio::test]
+async fn fetch_and_successful_package_done_renew_only_the_active_move() {
+    let n = node("move-renewal");
+    std::fs::create_dir(n.dir.join("work")).unwrap();
+    let id = move_session(&n, "work");
+    let package = || package_local(&n.state, &id, "handoff", Vec::new());
+    let fetch = |token: &str| move_rpc(&n, "code.fetch", json!({ "token": token, "name": "workspace.tar" }));
+    let done = |token: &str, moved| move_rpc(&n, "code.package_done", json!({ "id": id, "token": token, "moved": moved }));
+    let ten_minutes = Duration::from_secs(10 * 60);
+    let six_minutes = Duration::from_secs(6 * 60);
+
+    let first = package().await.unwrap();
+    let token = first["token"].as_str().unwrap();
+    n.state.code.age_move(&id, ten_minutes);
+    fetch(token).await.unwrap();
+    n.state.code.age_move(&id, six_minutes);
+    assert!(n.state.code.is_moving(&id), "fetch renewed the move");
+    n.state.code.age_move(&id, Duration::from_secs(4 * 60));
+    done(token, true).await.unwrap();
+    n.state.code.age_move(&id, six_minutes);
+    assert!(n.state.code.is_moving(&id), "successful completion renewed the move");
+    n.state.code.age_move(&id, ten_minutes);
+    assert!(!n.state.code.is_moving(&id), "the completed move still expires");
+
+    let second = package().await.unwrap();
+    let token = second["token"].as_str().unwrap();
+    let forged = format!("handoff-{id}-{}", db::new_id());
+    let outbox = handoff::outbox(&n.state.data_dir);
+    std::fs::create_dir(outbox.join(&forged)).unwrap();
+    std::fs::write(outbox.join(&forged).join("workspace.tar"), b"test").unwrap();
+    n.state.code.age_move(&id, ten_minutes);
+    fetch(&forged).await.unwrap();
+    n.state.code.age_move(&id, six_minutes);
+    assert!(!n.state.code.is_moving(&id), "an unknown token cannot renew this session");
+    fetch(token).await.unwrap();
+    assert!(!n.state.code.is_moving(&id), "an expired move cannot be revived");
+
+    let third = package().await.unwrap();
+    done(third["token"].as_str().unwrap(), false).await.unwrap();
+    assert!(!n.state.code.is_moving(&id), "failed completion clears the mark");
+}
+
+#[tokio::test]
+async fn late_fetch_and_package_done_cannot_recreate_a_cleared_move() {
+    let n = node("late-move-rpcs");
+    std::fs::create_dir(n.dir.join("work")).unwrap();
+    let id = move_session(&n, "work");
+    let package = package_local(&n.state, &id, "handoff", Vec::new()).await.unwrap();
+    let token = package["token"].as_str().unwrap();
+    assert!(n.state.code.clear_move(&id));
+    move_rpc(&n, "code.fetch", json!({ "token": token, "name": "workspace.tar" })).await.unwrap();
+    assert!(!n.state.code.is_moving(&id), "fetch after sync cannot recreate the mark");
+    move_rpc(&n, "code.package_done", json!({ "id": id, "token": token, "moved": true })).await.unwrap();
+    assert!(!n.state.code.is_moving(&id), "completion after sync cannot recreate the mark");
+}
+
+#[tokio::test]
+async fn a_move_whose_answer_was_lost_can_be_asked_for_again() {
+    let n = node("move-retry");
+    std::fs::create_dir(n.dir.join("work")).unwrap();
+    let id = move_session(&n, "work");
+    let lost = package_local(&n.state, &id, "handoff", Vec::new()).await.unwrap();
+    let again = package_local(&n.state, &id, "handoff", Vec::new()).await.unwrap();
+    let failed = |p: &Value| move_rpc(&n, "code.package_done", json!({ "id": id, "token": p["token"], "moved": false }));
+    failed(&lost).await.unwrap();
+    assert!(n.state.code.is_moving(&id), "the first try's late failure does not end the second");
+    failed(&again).await.unwrap();
+    assert!(!n.state.code.is_moving(&id));
+}
+
+#[tokio::test]
+async fn packaging_error_clears_the_move() {
+    let n = node("packaging-error");
+    let id = move_session(&n, "missing-work");
+    let error = package_local(&n.state, &id, "handoff", Vec::new()).await.unwrap_err();
+    assert!(error.to_string().contains("doesn't exist on this computer"), "{error:#}");
+    assert!(!n.state.code.is_moving(&id));
+}
+
+#[tokio::test]
+async fn a_session_gone_after_drain_clears_the_move_on_early_return() {
+    let n = node("packaging-session-gone");
+    let id = move_session(&n, "work");
+    let mut agent = n.state.code.attach_test_agent(&id);
+    let mut package = std::pin::pin!(package_local(&n.state, &id, "handoff", Vec::new()));
+    let reply = tokio::select! {
+        result = &mut package => panic!("packaging returned before the drain: {result:?}"),
+        cmd = agent.recv() => match cmd {
+            Some(code::acp::AgentCmd::DrainQueuedAgent { reply }) => reply,
+            _ => panic!("the queue was not asked for first"),
+        },
+    };
+    assert!(n.state.code.is_moving(&id));
+    n.state.db.delete_code_session(&id).unwrap();
+    reply.send(Vec::new()).unwrap();
+    assert_eq!(package.await.unwrap_err().to_string(), "no such session");
+    assert!(!n.state.code.is_moving(&id));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -821,6 +964,18 @@ async fn a_slow_join_request_is_waited_for() {
     assert!(t0.elapsed() >= Duration::from_secs(11), "the injected delay was in the wait: {:?}", t0.elapsed());
 }
 
+/// The same for a computer: a refused passphrase is final, so the wait ends with it, not after `JOIN_WAIT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_join_ends_the_wait_with_the_computers_error() {
+    let (a, b) = (node("alpha-failed-node-join"), node("bravo-failed-node-join"));
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    b.state.mesh.join(&format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap()), "not the passphrase of a", "b").unwrap();
+    let waited = tokio::spawn(async move { until_node_join("join request", &b, || false).await });
+    let msg = *waited.await.unwrap_err().into_panic().downcast::<String>().unwrap();
+    assert!(msg.starts_with("the join failed while waiting for join request:") && msg.contains("passphrase"), "{msg}");
+}
+
 /// A join the phone reports as failed ends the wait at once with the phone's own error, not a timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_join_ends_the_wait_with_the_phones_error() {
@@ -1083,7 +1238,7 @@ async fn a_computer_that_predates_the_role_cannot_join_a_mesh_with_observers() {
     until("new listener", 5, || new.state.mesh.bound_port().is_some()).await;
     new.state.mesh.join(&url, PASS, "new").unwrap();
     let nid = new.state.mesh.node_id().to_owned();
-    until("the updated computer's request", 10, || {
+    until_node_join("the updated computer's request", &new, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == nid.as_str())
     })
     .await;
@@ -1109,7 +1264,7 @@ async fn a_waiting_older_computer_is_refused_at_approval_once_an_observer_exists
     until("old listener", 5, || old.state.mesh.bound_port().is_some()).await;
     old.state.mesh.join(&url, PASS, "old").unwrap();
     let oid = old.state.mesh.node_id().to_owned();
-    until("old computer waits", 10, || {
+    until_node_join("old computer waits", &old, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == oid.as_str())
     })
     .await;
@@ -2037,9 +2192,9 @@ async fn an_observer_record_is_never_synced_to_a_downgraded_member_over_an_open_
     c.state.mesh.start();
     until("C's listener", 5, || c.state.mesh.bound_port().is_some()).await;
     c.state.mesh.join(&url, PASS, "c").unwrap();
-    until("join request", 10, || !a.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
+    until_node_join("join request", &c, || !a.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
     a.state.mesh.approve(&cn).await.unwrap();
-    until("C is a member", 10, || c.state.mesh.is_member()).await;
+    until_node_join("C is a member", &c, || c.state.mesh.is_member()).await;
     // B and C come back on the ports the others already know. B and C learn each other's address only now, from
     // A's link report, which names a peer's address only if its Hello to A carried its listening port. Restarted
     // with `set_config` alone, a node dialed A while its old listener still held the port (EADDRINUSE for about
@@ -2416,6 +2571,157 @@ async fn phone_snapshot_carries_the_hosts_session_file() {
     // A phone that doesn't ask (an older app) is answered as before.
     let snap = p.client.subscribe(&topic, true).await.unwrap();
     assert!(snap["snapshot"]["attach"]["history"].is_null(), "{snap}");
+}
+
+#[test]
+fn phone_snapshot_does_not_double_startup_replay() {
+    use code::acp::{CodeEvent, Delivery};
+    let a = node("loading-file");
+    let s = a
+        .state
+        .db
+        .create_code_session(&a.dir.to_string_lossy(), None, "patchbay", "default")
+        .unwrap();
+    let sid = db::new_id();
+    a.state
+        .db
+        .update_code_session(&s.id, Some(&sid), None, None)
+        .unwrap();
+    let dir = patchbay_agent::sessions_dir(&a.state.data_dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let prompt = "stored prompt";
+    let record = json!({ "t": "msg", "m": { "role": "user", "parts": [{ "type": "text", "data": prompt }] } });
+    let file = dir.join(format!("{sid}.jsonl"));
+    std::fs::write(&file, format!("{record}\n")).unwrap();
+
+    let send = |text: &str| {
+        emit(
+            &a,
+            &s.id,
+            CodeEvent::UserPrompt {
+                prompt_id: db::new_id(),
+                text: text.into(),
+                origin: String::new(),
+                attachments: json!([]),
+                delivery: Delivery::Sent,
+            },
+        )
+    };
+    let attach = || code_attach_catch_up(&a.state, &s.id, true);
+    let is_prompt = |update: &Value| {
+        update["sessionUpdate"] == "user_message_chunk" && update["content"]["text"] == prompt
+    };
+    let shown = |snapshot: &Value, after: &[Value]| {
+        let page = snapshot["history"]["updates"].as_array();
+        page.into_iter().flatten().filter(|u| is_prompt(u)).count()
+            + snapshot["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .chain(after)
+                .map(|e| &e["update"])
+                .filter(|u| is_prompt(u) && !(page.is_some() && u["_meta"]["sessionLoadReplay"] == true))
+                .count()
+    };
+    assert_eq!(shown(&attach(), &[]), 1, "a stopped session shows the file");
+
+    // `mid_turn`: the restart cuts off the turn of the stored prompt.
+    for (saved, mid_turn) in [(false, false), (true, false), (true, true)] {
+        if mid_turn {
+            send(prompt);
+        }
+        if saved {
+            let cache =
+                json!({ "v": 1, "entries": [{ "kind": "user", "text": prompt }], "toolCalls": {} });
+            a.state
+                .db
+                .set_code_transcript(&s.id, &cache.to_string())
+                .unwrap();
+        }
+        emit(&a, &s.id, CodeEvent::Restarting {});
+        let _agent = a.state.code.attach_test_agent(&s.id);
+        emit(
+            &a,
+            &s.id,
+            CodeEvent::Status {
+                state: "starting".into(),
+                message: None,
+            },
+        );
+        let opening = attach();
+        assert_eq!(opening["running"], true);
+        assert_eq!(opening["busy"], mid_turn);
+        assert!(
+            opening["events"].as_array().unwrap().iter().all(|e| e["type"] != "sessionReady"),
+            "the previous run's ready event is gone: {opening}"
+        );
+        assert_eq!(
+            shown(&opening, &[]),
+            1,
+            "the file is visible even if startup stalls"
+        );
+        let point = serde_json::from_value(opening["point"].clone()).unwrap();
+        let live_start = a.events.lock().unwrap().len();
+        emit(
+            &a,
+            &s.id,
+            CodeEvent::Update {
+                update: json!({ "sessionUpdate": "user_message_chunk", "content": { "type": "text", "text": prompt }, "_meta": { "sessionLoadReplay": true } }),
+            },
+        );
+        let mid_replay = attach();
+        emit(
+            &a,
+            &s.id,
+            CodeEvent::SessionReady {
+                acp_session_id: sid.clone(),
+                models: Value::Null,
+                modes: Value::Null,
+                loaded: true,
+                capabilities: Value::Null,
+                agent_info: Value::Null,
+                config_options: json!([]),
+                extensions: Default::default(),
+                approval_gaps: &[],
+            },
+        );
+        let live: Vec<_> = a.events.lock().unwrap()[live_start..]
+            .iter()
+            .filter(|(name, _)| name == code::acp::EVENT)
+            .map(|(_, env)| env["event"].clone())
+            .collect();
+        assert!(live.iter().any(|e| is_prompt(&e["update"])), "{live:?}");
+        assert_eq!(shown(&opening, &live), 1, "{opening} + {live:?}");
+        let resumed = code_resume_local(&a.state, &s.id, Some(point), &[]);
+        assert_eq!(resumed["mode"], "delta", "{resumed}");
+        let after: Vec<_> = resumed["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|env| env["event"].clone())
+            .collect();
+        assert!(after.iter().any(|e| is_prompt(&e["update"])), "{resumed}");
+        assert_eq!(shown(&opening, &after), 1, "{opening} + {resumed}");
+        assert_eq!(shown(&mid_replay, &[]), 1, "{mid_replay}");
+        let ready = attach();
+        assert_eq!(
+            ready["history"]["updates"].as_array().unwrap().len(),
+            1,
+            "{ready}"
+        );
+        assert_eq!(shown(&ready, &[]), 1, "{ready}");
+    }
+
+    // A turn of this run: the page stops before its prompt, which the events bring.
+    let next = json!({ "t": "msg", "m": { "role": "user", "parts": [{ "type": "text", "data": "next prompt" }] } });
+    std::fs::write(&file, format!("{record}\n{next}\n")).unwrap();
+    let _agent = a.state.code.attach_test_agent(&s.id);
+    send("next prompt");
+    let running = attach();
+    assert_eq!(shown(&running, &[]), 1, "{running}");
+    assert!(!running["history"]["updates"].to_string().contains("next prompt"), "{running}");
+    let prompts = running["events"].as_array().unwrap().iter().filter(|e| e["type"] == "userPrompt");
+    assert_eq!(prompts.map(|e| e["text"].as_str().unwrap()).collect::<Vec<_>>(), ["next prompt"], "{running}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4192,9 +4498,9 @@ async fn relayed_untagged_plan_usage_names_the_origin_not_the_relay() {
     until("B listens", 5, || b.state.mesh.bound_port().is_some()).await;
     let url = format!("127.0.0.1:{}", b.state.mesh.bound_port().unwrap());
     c.state.mesh.join(&url, PASS, "c").unwrap();
-    until("join request", 10, || !b.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
+    until_node_join("join request", &c, || !b.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
     b.state.mesh.approve(&cn).await.unwrap();
-    until("C is a member", 10, || c.state.mesh.is_member()).await;
+    until_node_join("C is a member", &c, || c.state.mesh.is_member()).await;
     let state_of = |n: &Node, id: &str| {
         n.state.mesh.status()["members"].as_array().unwrap().iter().find(|m| m["nodeId"] == id).map(|m| m["state"].as_str().unwrap().to_owned()).unwrap_or_default()
     };
@@ -4747,6 +5053,45 @@ async fn secondary_dir_named_dot_claude_is_never_misread_as_default_or_folded_in
     );
 }
 
+/// The stored Cursor and Antigravity reports keep their one-object format: what an older version saved is
+/// the report shown after a start, and a peer's report for another account changes neither it nor the
+/// setting and tells the window nothing. It is only kept as that account's reading.
+#[tokio::test]
+async fn a_stored_plan_report_stays_the_one_shown_beside_another_account() {
+    use code::usage_reading::Reader;
+    let first = node("stored-plan-report");
+    let at = code::cursor_plan::now() - 60;
+    let stored = [
+        (CURSOR_PLAN_KEY, json!({ "accountId": "42", "observedAt": at, "auto": 40.0 }).to_string()),
+        (ANTIGRAVITY_PLAN_KEY, json!({ "accountId": "me@example.com", "observedAt": at, "buckets": [{ "bucketId": "gemini-5h", "displayName": "5h", "remainingFraction": 0.75 }] }).to_string()),
+    ];
+    for (key, value) in &stored {
+        first.state.db.set_setting(key, value).unwrap();
+    }
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ev = events.clone();
+    let emit: mesh::node::UiSink = Arc::new(move |n: &str, _| ev.lock().unwrap().push(n.to_owned()));
+    let mesh = Mesh::new(first.state.db.clone(), first.dir.to_path_buf(), Arc::new(MemKeyStore::default())).unwrap();
+    let state = AppState::new(first.state.db.clone(), first.dir.to_path_buf(), mesh, emit);
+
+    adopt_cursor_plan(&state, cursor_report("other", 99.0), false);
+    adopt_antigravity_plan(&state, antigravity_report("other@example.com"), false);
+    let (cursor, google) = (state.code.cursor_plan.latest().unwrap(), state.code.antigravity_plan.latest().unwrap());
+    assert_eq!((cursor.account_id.as_str(), cursor.auto), ("42", Some(40.0)));
+    assert_eq!((google.account_id.as_str(), google.buckets.len()), ("me@example.com", 1));
+    for (key, value) in &stored {
+        assert_eq!(state.db.get_setting(key).unwrap().as_ref(), Some(value), "{key}");
+    }
+    assert!(!events.lock().unwrap().iter().any(|n| n == CURSOR_PLAN_EVENT || n == ANTIGRAVITY_PLAN_EVENT));
+    assert_eq!(Reader::Cursor.accounts(&state.code), ["42", "other"]);
+    assert_eq!(Reader::Antigravity.accounts(&state.code), ["me@example.com", "other@example.com"]);
+
+    // A newer one for the account shown is saved in the same format.
+    adopt_cursor_plan(&state, cursor_report("42", 55.0), false);
+    let saved: Value = serde_json::from_str(&state.db.get_setting(CURSOR_PLAN_KEY).unwrap().unwrap()).unwrap();
+    assert_eq!((&saved["accountId"], &saved["auto"]), (&json!("42"), &json!(55.0)));
+}
+
 /// Cursor plan usage one member fetched reaches the others; a different account is ignored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cursor_plan_limits_reach_peers_on_the_same_account() {
@@ -4821,7 +5166,7 @@ async fn phone_rejects_but_cannot_approve_join_requests() {
     c.state.mesh.join(&url_b, PASS, "c").unwrap();
     let cid = c.state.mesh.node_id().to_owned();
     let waiting = |id: &str| p.client.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == id);
-    until("request reaches the phone", 10, || waiting(&cid)).await;
+    until_node_join("request reaches the phone", &c, || waiting(&cid)).await;
     until("joiner code", 5, || c.state.mesh.status()["joining"]["code"].is_string()).await;
     let seen = p.client.status()["pending"].as_array().unwrap().iter().find(|r| r["nodeId"] == cid.as_str()).cloned().unwrap();
     assert_eq!(seen["code"], c.state.mesh.status()["joining"]["code"], "the phone shows the joiner's code");
@@ -4833,7 +5178,7 @@ async fn phone_rejects_but_cannot_approve_join_requests() {
     assert!(!c.state.mesh.is_member());
     assert!(waiting(&cid), "the refused request stays pending");
     b.state.mesh.approve(&cid).await.unwrap();
-    until("charlie joins", 10, || c.state.mesh.is_member()).await;
+    until_node_join("charlie joins", &c, || c.state.mesh.is_member()).await;
     assert_eq!(members::get(&c.state.db, &cid).unwrap().unwrap().approver, b.state.mesh.node_id(), "a computer's signature");
     until("request clears", 10, || !waiting(&cid)).await;
 
@@ -4857,7 +5202,7 @@ async fn phone_rejects_but_cannot_approve_join_requests() {
     // And it can turn one away.
     d.state.mesh.join(&url_a, PASS, "d").unwrap();
     let did = d.state.mesh.node_id().to_owned();
-    until("second request reaches the phone", 10, || waiting(&did)).await;
+    until_node_join("second request reaches the phone", &d, || waiting(&did)).await;
     p.client.reject(&did).await.unwrap();
     until("delta is turned away", 10, || d.state.mesh.status()["joining"]["status"] == "rejected").await;
     assert!(!d.state.mesh.is_member());
@@ -7533,6 +7878,104 @@ fn delivery_pair(n: &Node) -> (db::CodeSession, db::CodeSession, tokio::sync::mp
     (source, target, rx)
 }
 
+/// Two sessions that message each other: the sender, the target, and what each one's agent is handed.
+type Pair = (db::CodeSession, db::CodeSession, tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>, tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>);
+
+fn resend_pair(n: &Node) -> Pair {
+    let (source, target, rx_target) = delivery_pair(n);
+    let rx_source = n.state.code.attach_test_agent(&source.id);
+    (source, target, rx_source, rx_target)
+}
+
+/// Send `text` and let the target's agent take it; its message id.
+async fn send_taken(n: &Node, source: &str, target: &str, text: &str, rx: &mut tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>) -> String {
+    let (r, got) = tokio::join!(send_agent_message(&n.state, n.state.mesh.node_id(), source, target, text), take_agent_message(rx));
+    let r = r.unwrap();
+    assert_eq!(r["delivery"], "sent", "{r}");
+    assert!(got.text.contains(text), "{}", got.text);
+    r["messageId"].as_str().unwrap().to_owned()
+}
+
+/// The sender's answer to sending `text` again, for one the target's agent must not get.
+async fn send_repeated(n: &Node, source: &str, target: &str, text: &str) -> serde_json::Value {
+    let send = send_agent_message(&n.state, n.state.mesh.node_id(), source, target, text);
+    tokio::time::timeout(Duration::from_secs(10), send).await.expect("answered without the agent").unwrap()["delivery"].clone()
+}
+
+fn dropped_from(n: &Node, source: &str, id: &str) -> Vec<code::acp::QueuedAgentMessage> {
+    let origin = format!("agent:{}:{source}", n.state.mesh.node_id());
+    vec![code::acp::QueuedAgentMessage { message_id: id.into(), preview: "do it".into(), origin }]
+}
+
+fn failed_turn(n: &Node, source: &str, target: &str, id: &str, tool_calls: u32) -> turn_failure::TurnEnded {
+    let origin = format!("agent:{}:{source}", n.state.mesh.node_id());
+    turn_failure::TurnEnded {
+        session_id: target.to_owned(),
+        turn_id: "t".into(),
+        outcome: "error",
+        messages: vec![turn_failure::TurnMessage { id: id.into(), origin, text: "do it".into() }],
+        tool_calls,
+        failure: Some(turn_failure::Failure { kind: "crash".into(), resets_at: None }),
+    }
+}
+
+/// pb-20261225-21: a message dropped from the queue is sent again the moment its sender hears of it,
+/// and arrives. One that was handled is still a repeat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_message_sent_again_is_delivered() {
+    let n = node("resend-dropped");
+    let (source, target, mut rx_source, mut rx) = resend_pair(&n);
+    send_taken(&n, &source.id, &target.id, "handled", &mut rx).await;
+    let lost = send_taken(&n, &source.id, &target.id, "do it", &mut rx).await;
+    assert_eq!(send_repeated(&n, &source.id, &target.id, "do it").await, "duplicate", "it still waits");
+    let dropped = dropped_from(&n, &source.id, &lost);
+    tokio::join!(crate::tell_senders_of_dropped(&n.state, &target.id, dropped, "the agent crashed"), async {
+        // Not answered before the message went again: the notice is still being sent.
+        let Some(code::acp::AgentCmd::Prompt { msg, reply, .. }) = rx_source.recv().await else { panic!("expected the notice") };
+        assert!(msg.text.contains(&lost), "{}", msg.text);
+        let again = send_taken(&n, &source.id, &target.id, "do it", &mut rx).await;
+        assert_ne!(again, lost);
+        reply.unwrap().send(Ok(code::acp::Delivery::Sent)).unwrap();
+    });
+    assert_eq!(send_repeated(&n, &source.id, &target.id, "do it").await, "duplicate", "the second one is remembered");
+    assert_eq!(send_repeated(&n, &source.id, &target.id, "handled").await, "duplicate");
+}
+
+/// pb-20261225-21: the same for a message whose turn failed, also when the turn had used a tool: the
+/// notice leaves it to the sender whether to send again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_whose_turn_failed_is_delivered_when_sent_again() {
+    let n = node("resend-failed");
+    let (source, target, mut rx_source, mut rx) = resend_pair(&n);
+    send_taken(&n, &source.id, &target.id, "handled", &mut rx).await;
+    let mut id = send_taken(&n, &source.id, &target.id, "do it", &mut rx).await;
+    for tool_calls in [0, 2] {
+        let ended = failed_turn(&n, &source.id, &target.id, &id, tool_calls);
+        let ((), again) = tokio::join!(crate::notify_turn_failure(&n.state, ended), async {
+            let Some(code::acp::AgentCmd::Prompt { msg, reply, .. }) = rx_source.recv().await else { panic!("expected the notice") };
+            assert!(msg.text.contains(&id), "{}", msg.text);
+            let again = send_taken(&n, &source.id, &target.id, "do it", &mut rx).await;
+            reply.unwrap().send(Ok(code::acp::Delivery::Sent)).unwrap();
+            again
+        });
+        id = again;
+    }
+    assert_eq!(send_repeated(&n, &source.id, &target.id, "handled").await, "duplicate");
+}
+
+/// pb-20261225-21: a sender that has had its share of notices is told nothing more, and can still send again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_message_can_be_sent_again_without_a_notice() {
+    let n = node("resend-silent");
+    let (source, target, _rx_source, mut rx) = resend_pair(&n);
+    while n.state.turn_notices.admit_notice(&target.id, &source.id, crate::now_secs()) != turn_failure::Admit::Silent {}
+    let first = send_taken(&n, &source.id, &target.id, "do it", &mut rx).await;
+    crate::tell_senders_of_dropped(&n.state, &target.id, dropped_from(&n, &source.id, &first), "the agent crashed").await;
+    let second = send_taken(&n, &source.id, &target.id, "do it", &mut rx).await;
+    crate::notify_turn_failure(&n.state, failed_turn(&n, &source.id, &target.id, &second, 0)).await;
+    send_taken(&n, &source.id, &target.id, "do it", &mut rx).await;
+}
+
 async fn answer(rx: &mut tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>, how: code::acp::Delivery) {
     match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("message arrives").expect("agent open") {
         code::acp::AgentCmd::Prompt { reply, .. } => reply.unwrap().send(Ok(how)).unwrap(),
@@ -9859,7 +10302,7 @@ async fn phone_switches_to_a_computer_that_joined_after_its_initial_refresh() {
     let url = format!("127.0.0.1:{}", a.state.mesh.bound_port().unwrap());
     b.state.mesh.join(&url, PASS, "b").unwrap();
     let bn = b.state.mesh.node_id().to_owned();
-    until("B's join request", 10, || {
+    until_node_join("B's join request", &b, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == bn)
     })
     .await;
@@ -10055,7 +10498,7 @@ async fn a_limited_phone_is_not_shown_join_requests_or_the_member_list() {
     c.state.mesh.start();
     until("C's listener", 5, || c.state.mesh.bound_port().is_some()).await;
     c.state.mesh.join(&url, PASS, "c").unwrap();
-    until("the full phone is told", 10, || full.count(|n, _| n == EV_JOIN_REQUEST) >= 1).await;
+    until_node_join("the full phone is told", &c, || full.count(|n, _| n == EV_JOIN_REQUEST) >= 1).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(own.count(|n, _| n == EV_JOIN_REQUEST), 0, "a limited phone was told who is waiting to join");
 
@@ -10525,7 +10968,7 @@ async fn a_computer_without_scope_hops_cannot_join_a_mesh_with_a_scoped_phone_bo
     until("current listener", 5, || cur.state.mesh.bound_port().is_some()).await;
     cur.state.mesh.join(&url, PASS, "current").unwrap();
     let (oid, cid) = (old.state.mesh.node_id().to_owned(), cur.state.mesh.node_id().to_owned());
-    until("the current computer's join request", 15, || {
+    until_node_join("the current computer's join request", &cur, || {
         a.state.mesh.status()["pending"].as_array().unwrap().iter().any(|r| r["nodeId"] == cid.as_str())
     })
     .await;
@@ -12552,7 +12995,7 @@ async fn a_call_over_a_relayed_link_waits_behind_few_sync_batches() {
     c.state.mesh.start();
     until("C's listener", 5, || c.state.mesh.bound_port().is_some()).await;
     c.state.mesh.join(&format!("127.0.0.1:{}", b.state.mesh.bound_port().unwrap()), PASS, "c").unwrap();
-    until("join request", 10, || !b.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
+    until_node_join("join request", &c, || !b.state.mesh.status()["pending"].as_array().unwrap().is_empty()).await;
     b.state.mesh.approve(&cn).await.unwrap();
     until("A and C meet through B", 20, || a.state.mesh.connected(&cn) && c.state.mesh.connected(&an)).await;
     assert!(!a.state.mesh.connected_directly(&cn), "the link is relayed");
@@ -13155,4 +13598,144 @@ async fn session_limit_report_is_display_only_and_contains_only_the_reset() {
         delivery: code::acp::Delivery::Sent,
     });
     assert!(!a.state.mesh.live()[&target.id].limited);
+}
+
+// ---- one unanswered messaging call must not block the ones after it (pb-20261225-67) ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_message_to_a_session_still_taking_one_is_not_sent_and_never_arrives() {
+    let a = node("alpha-admission-wait");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let mk = || a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap().id;
+    let (from, to) = (mk(), mk());
+    let mut rx = a.state.code.attach_test_agent(&to);
+    let me = a.state.mesh.node_id().to_owned();
+
+    let held = crate::chatgpt_fence::admission(&to).await;
+    let send = send_agent_message(&a.state, &me, &from, &to, "once");
+    let err = tokio::time::timeout(Duration::from_secs(20), send).await.expect("the send gives up").unwrap_err();
+    assert_eq!(err.to_string(), "Not sent: that session is still taking an earlier message. Nothing was delivered; try again in a few minutes.");
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(rx.try_recv().is_err(), "a message reported as not sent arrived");
+
+    let (r, got) = tokio::join!(send_agent_message(&a.state, &me, &from, &to, "once"), take_agent_message(&mut rx));
+    assert_eq!(r.unwrap()["delivery"], "sent", "not taken for a duplicate of the one not sent");
+    assert!(got.text.contains("once"), "{}", got.text);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_desktop_prompt_waits_past_the_agent_admission_limit_and_arrives() {
+    let a = node("desktop-admission-wait");
+    let id = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "grok", "default").unwrap().id;
+    let mut rx = a.state.code.attach_test_agent(&id);
+    let me = a.state.mesh.node_id().to_owned();
+
+    let held = crate::chatgpt_fence::admission(&id).await;
+    // Keep polling the same prompt after the test's timeout.
+    let mut prompt = std::pin::pin!(code_prompt_local(&a.state, id, "from the window".into(), vec![], vec![], me.clone(), None, false));
+    let wait = AGENT_ADMISSION_WAIT + Duration::from_secs(1);
+    assert!(tokio::time::timeout(wait, prompt.as_mut()).await.is_err(), "the prompt must still be waiting");
+    assert!(rx.try_recv().is_err());
+
+    drop(held);
+    let (result, got) = tokio::join!(prompt, take_agent_message(&mut rx));
+    assert!(matches!(result.unwrap(), code::acp::Delivery::Sent));
+    assert_eq!(got.text, "from the window");
+    assert_eq!(got.origin, me);
+}
+
+/// The whole path, on the real agent loop: an agent that does not answer a steer frees the session for the next
+/// message, and its late answer leaves the next holder's lock alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hung_steer_does_not_block_the_next_agent_message() {
+    let a = node("alpha-hung-steer");
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let mk = || a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap().id;
+    let (from, to) = (mk(), mk());
+    let fake = crate::test_support::TestDir::new("pb", "hung-steer-agent");
+    let Some((events, tx, thread)) = code::acp::tests::spawn_fake_agent_with(&fake, &["--no-methods", "--steering"], "") else {
+        eprintln!("skipped: no python");
+        return;
+    };
+    let until_event = |what: &'static str, f: fn(&code::acp::CodeEvent) -> bool| {
+        let events = events.clone();
+        async move { until(what, 20, || events.lock().unwrap().iter().any(f)).await }
+    };
+    until_event("sessionReady", |e| matches!(e, code::acp::CodeEvent::SessionReady { .. })).await;
+    tx.send(code::acp::AgentCmd::prompt("hold")).unwrap();
+    a.state.code.attach_test_loop(&to, tx.clone(), thread);
+    let me = a.state.mesh.node_id().to_owned();
+    let send = |text: &'static str| send_agent_message(&a.state, &me, &from, &to, text);
+    let limit = Duration::from_secs(20);
+
+    let r = tokio::time::timeout(limit, send("TARDY")).await.expect("answered without the agent").unwrap();
+    assert_eq!(r["delivery"], "steered");
+    let r = tokio::time::timeout(limit, send("also this")).await.expect("not blocked").unwrap();
+    assert_eq!(r["delivery"], "steered");
+    let next = crate::chatgpt_fence::admission(&to).await;
+    until_event("the late refusal", |e| matches!(e, code::acp::CodeEvent::UserPrompt { delivery: code::acp::Delivery::Queued, .. })).await;
+    assert!(crate::chatgpt_fence::try_admission(&to).is_err(), "the late answer released the next holder's lock");
+    drop(next);
+    tx.send(code::acp::AgentCmd::Shutdown).unwrap();
+}
+
+/// Creates side by side: the creator's lock keeps them inside the limit of running children.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_creates_never_exceed_the_limit() {
+    let a = node("alpha-parallel-create");
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let creator = a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap().id;
+    let _rx = a.state.code.attach_test_agent(&creator);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let children = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Some((_, mut rx)) = started.recv().await {
+            take_agent_message(&mut rx).await;
+            open.push(rx);
+        }
+    });
+
+    let create = || create_agent_session(&a.state, &creator, &cwd, "x", None, None, None);
+    let r = tokio::join!(create(), create(), create(), create(), create(), create(), create(), create());
+    let made = [r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7].into_iter().filter(Result::is_ok).count();
+    assert_eq!(made as i64, MAX_CREATED_SESSIONS);
+    assert_eq!(a.state.db.count_created_by(&creator).unwrap() as i64, MAX_CREATED_SESSIONS);
+    children.abort();
+}
+
+/// A start that hangs keeps its creator's lock: later creates and wakes give up instead of piling up behind it,
+/// and nothing they asked for happens afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hung_start_does_not_hold_up_later_creates_and_wakes_for_good() {
+    let a = node("alpha-hung-start");
+    let proj = a.dir.join("proj");
+    repo(&proj);
+    let cwd = proj.to_string_lossy().into_owned();
+    let mk = || a.state.db.create_code_session(&cwd, None, "grok", "auto").unwrap().id;
+    let (creator, stopped) = (mk(), mk());
+    a.state.db.set_code_session_created_by(&stopped, &creator).unwrap();
+    let _rx = a.state.code.attach_test_agent(&creator);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let me = a.state.mesh.node_id().to_owned();
+
+    let hung = creator_slot_lock(&creator).await.unwrap();
+    let both = async {
+        tokio::join!(
+            create_agent_session(&a.state, &creator, &cwd, "x", None, None, None),
+            send_agent_message(&a.state, &me, &creator, &stopped, "wake up"),
+        )
+    };
+    let (create, wake) = tokio::time::timeout(Duration::from_secs(60), both).await.expect("both give up");
+    for err in [create.unwrap_err(), wake.unwrap_err()] {
+        assert!(err.to_string().starts_with("Not done: "), "{err}");
+    }
+    drop(hung);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(started.try_recv().is_err(), "an agent started after its caller was told it would not");
+    assert_eq!(a.state.db.count_created_by(&creator).unwrap(), 1, "only the stopped child");
 }

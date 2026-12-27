@@ -1036,7 +1036,6 @@ fn spawn_gbot_turn(
     state: &AppState,
     conversation_id: String,
     target: String,
-    start_cursor: Option<String>,
     text: String,
     parent_id: Option<String>,
     local: chat::ChatSink,
@@ -1063,7 +1062,6 @@ fn spawn_gbot_turn(
             &paths,
             &conversation_id,
             &target,
-            start_cursor.as_deref(),
             &text,
             parent_id.as_deref(),
             &emit,
@@ -1109,7 +1107,6 @@ async fn send_gbot_message(
         state,
         conversation_id,
         target,
-        conv.gbot_cursor,
         text,
         parent,
         channel_sink(on_event),
@@ -1518,7 +1515,7 @@ async fn archive_code_session_guarded(
     let mut _slot = None;
     if !archived {
         let root = state.db.lineage_of(id)?.unwrap_or_else(|| id.to_owned());
-        _slot = Some(creator_slot_lock(&root).await);
+        _slot = Some(creator_slot_lock(&root).await?);
         let others: Vec<String> = state.db.unarchived_in_lineage(&root)?.into_iter().filter(|s| s != id).collect();
         if others.len() >= MAX_DESKS_PER_LINEAGE as usize {
             return Err(lineage_full(state, &others[0]));
@@ -1884,6 +1881,12 @@ fn on_code_event(state: &AppState, env: code::acp::Envelope) {
                 l.stalled = None;
             }
             match &env.event {
+                // The run before is over: until this one is ready it only loads what the file has.
+                CodeEvent::Status { state: s, .. } if s == "starting" => {
+                    if let Some(l) = live.get_mut(&id) {
+                        l.ready = None;
+                    }
+                }
                 CodeEvent::Stalled { .. } => live.entry(id).or_default().stalled = Some(ev),
                 CodeEvent::SessionReady { .. } => {
                     // R2-1: record ACP initialize agentInfo.version for this launch (cleared at
@@ -2328,10 +2331,7 @@ fn adopt_cursor_plan(state: &AppState, mut limits: code::cursor_plan::CursorPlan
     } else {
         limits.observed_at = limits.observed_at.min(code::cursor_plan::now());
         let local = state.code.cursor_plan.latest().map(|l| l.account_id);
-        // Peers with no local Cursor login still show a report; those with a different account ignore it.
-        if local.as_deref().is_some_and(|a| a != limits.account_id) {
-            return;
-        }
+        // Peers with no local Cursor login still show a report; those with a different account only keep it.
         if !state.code.cursor_plan.adopt_mesh(limits.clone(), local.as_deref()) {
             return;
         }
@@ -2491,9 +2491,6 @@ fn adopt_antigravity_plan(
     } else {
         limits.observed_at = limits.observed_at.min(code::antigravity_plan::now());
         let local = state.code.antigravity_plan.latest().map(|l| l.account_id);
-        if local.as_deref().is_some_and(|a| a != limits.account_id) {
-            return;
-        }
         if !state.code.antigravity_plan.adopt_mesh(limits.clone(), local.as_deref()) {
             return;
         }
@@ -2558,7 +2555,10 @@ async fn poll_antigravity_plan(state: &AppState) {
     }
     match code::antigravity_plan::fetch(&auth).await {
         Ok(limits) => adopt_antigravity_plan(state, limits, true),
-        Err(e) => tracing::debug!("antigravity plan: {e:#}"),
+        Err(e) => {
+            tracing::debug!("antigravity plan: {e:#}");
+            state.code.usage_failures.note(code::usage_reading::Reader::Antigravity, &e, code::plan_limits::now());
+        }
     }
 }
 
@@ -2625,7 +2625,10 @@ async fn poll_cursor_plan(state: &AppState) {
     }
     match code::cursor_plan::fetch(&auth).await {
         Ok(limits) => adopt_cursor_plan(state, limits, true),
-        Err(e) => tracing::debug!("cursor plan: {e:#}"),
+        Err(e) => {
+            tracing::debug!("cursor plan: {e:#}");
+            state.code.usage_failures.note(code::usage_reading::Reader::Cursor, &e, code::plan_limits::now());
+        }
     }
 }
 
@@ -2680,7 +2683,10 @@ async fn poll_grok_plan(state: &AppState, home: Option<String>, base_url: String
     }
     match code::grok_plan::fetch(home.as_deref(), &base_url).await {
         Ok(plan) => report_grok_plan(state, plan),
-        Err(e) => tracing::debug!("grok plan: {e:#}"),
+        Err(e) => {
+            tracing::debug!("grok plan: {e:#}");
+            state.code.usage_failures.note(code::usage_reading::Reader::Grok, &e, code::plan_limits::now());
+        }
     }
 }
 
@@ -2903,8 +2909,9 @@ fn enforce_plan_limit(state: &AppState) {
         }
         tracing::info!("usage limit: stopping {id} ({} at {}%)", hit.what, hit.percent);
         log_guard_stop(state, "claude", &account, Some(hit.percent), &id);
-        // Scheduled before the cancel, as in `enforce_cursor_plan_limit`.
-        let resume = prefs.usage_limit.auto_resume;
+        // Scheduled before the cancel, as in `enforce_cursor_plan_limit`. Not for a scheduled run: the
+        // cancel ends it, and can clear the marker read here.
+        let resume = prefs.usage_limit.auto_resume && !scheduler::is_unattended(&state.db, &id);
         if resume {
             state.code.plan.sessions.schedule_resume(&id, hit.resets_at);
         }
@@ -3272,7 +3279,12 @@ fn code_attach_catch_up(state: &AppState, id: &str, with_history: bool) -> serde
     let (mut tail, mut covered, mut point, mut through) = state.mesh.code_catch_up(id, native || has, !native);
     let mut history = None;
     if native {
-        let in_flight = state.code.is_busy(id) && covered && !tail.is_empty();
+        // The turn still running begins at a prompt this run of the agent took. A prompt from before
+        // a restart is in the file, which the agent replays while it loads.
+        let begins = tail.iter().rev().map(|env| &env["event"]).find(|e| {
+            (e["type"] == "userPrompt" && e["delivery"] == "sent") || (e["type"] == "status" && e["state"] == "starting")
+        });
+        let in_flight = state.code.is_busy(id) && covered && begins.is_some_and(|e| e["type"] == "userPrompt");
         history = native_history(state, id, None, HISTORY_PROMPTS, in_flight);
         if history.is_some() && !in_flight {
             // Nothing the file lacks: whatever the ring holds is in the page already.
@@ -3441,6 +3453,9 @@ async fn code_prompt_local(
     code_prompt_as(state, id, text, attachment_ids, mentions, origin, prompt_id, force, false).await
 }
 
+const AGENT_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 5 } else { 60 });
+const STILL_TAKING: &str = "Not sent: that session is still taking an earlier message. Nothing was delivered; try again in a few minutes.";
+
 /// `limited`: a limited phone's prompt; a start it causes re-judges the agent on the row it launches from.
 #[allow(clippy::too_many_arguments)]
 async fn code_prompt_as(
@@ -3456,7 +3471,13 @@ async fn code_prompt_as(
 ) -> anyhow::Result<code::acp::Delivery> {
     ensure_local_host(state, &id)?;
     // Held until the agent has taken this prompt: a switch to a ChatGPT sign-in waits for it (chatgpt_fence::admission).
-    let _admitted = chatgpt_fence::admission(&id).await;
+    let admission = chatgpt_fence::admission(&id);
+    // Another agent's message gives up: a session that never takes an earlier one must not hang its sender.
+    let _admitted = if origin.starts_with("agent:") {
+        tokio::time::timeout(AGENT_ADMISSION_WAIT, admission).await.map_err(|_| anyhow::anyhow!(STILL_TAKING))?
+    } else {
+        admission.await
+    };
     // The one check every prompt passes, whoever sends it and however it would be delivered (new turn, steered,
     // queued): while a scheduled run is open only the scheduler's own prompt for it gets in.
     if let Some(why) = scheduler::refuse_prompt(&state.db, &id, &origin) {
@@ -4068,7 +4089,7 @@ async fn start_and_prompt(
             && teams::dispatched_among(state, creator, &[target_session_id.to_owned()]) == 0
             && !state.db.is_successor(target_session_id)?
         {
-            _slot = Some(creator_slot_lock(creator).await);
+            _slot = Some(creator_slot_lock(creator).await?);
             ensure_creator_slot(state, creator).map_err(|e| anyhow::anyhow!("not delivered, the target session is stopped and cannot be started: {e}"))?;
         }
         code_start_local(state, target_session_id.to_owned()).await?;
@@ -4107,13 +4128,17 @@ fn lineage_full(state: &AppState, other: &str) -> anyhow::Error {
     anyhow::anyhow!("Archive '{title}' first: a desk can have only one successor running alongside it.")
 }
 
+const CREATOR_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 20 } else { 60 });
+const STILL_STARTING: &str = "Not done: another session from the same creator is still starting. Nothing was created, restored or delivered; try again in a few minutes.";
+
 /// The lock every start that counts toward `creator`'s cap holds from its cap check until the agent is
 /// running (a create, or a message waking a stopped child), so two of them cannot both pass at one short.
-async fn creator_slot_lock(creator: &str) -> tokio::sync::OwnedMutexGuard<()> {
+/// The wait has a limit: a start that hangs keeps the lock, and callers must not pile up behind it.
+async fn creator_slot_lock(creator: &str) -> anyhow::Result<tokio::sync::OwnedMutexGuard<()>> {
     static LOCKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
         std::sync::LazyLock::new(Default::default);
     let lock = LOCKS.lock().unwrap().entry(creator.to_owned()).or_default().clone();
-    lock.lock_owned().await
+    tokio::time::timeout(CREATOR_SLOT_WAIT, lock.lock_owned()).await.map_err(|_| anyhow::anyhow!(STILL_STARTING))
 }
 
 /// Refuses when `creator` already has [`MAX_CREATED_SESSIONS`] live created sessions: the one check both
@@ -4279,9 +4304,9 @@ pub(crate) async fn create_agent_session_for(
     // root (a lineage's desks create from different creators). The root never changes, so it is read first;
     // the creator's own lock is taken before it (the creator may be the root: then it is one lock).
     let lineage_root = if successor { Some(state.db.lineage_of(creator_id)?.unwrap_or_else(|| creator_id.to_owned())) } else { None };
-    let _one_at_a_time = creator_slot_lock(creator_id).await;
+    let _one_at_a_time = creator_slot_lock(creator_id).await?;
     let _lineage = match &lineage_root {
-        Some(r) if r != creator_id => Some(creator_slot_lock(r).await),
+        Some(r) if r != creator_id => Some(creator_slot_lock(r).await?),
         _ => None,
     };
     let creator = state
@@ -4633,6 +4658,8 @@ async fn tell_senders_of_dropped_by(
         .map(|c| c.title)
         .unwrap_or_else(|| target_id.to_owned());
     for m in dropped {
+        // Before the sender hears of it, and also when it is told nothing: it may send the text again at once.
+        agent_messaging::forget_delivery(&m.message_id);
         // A held message that queued behind a turn is dropped with the queue, not held again.
         if let Err(e) = held::dropped(&state.db, &m.message_id, reason, db::now_ms()) {
             tracing::error!("held message {} could not be ended: {e:#}", m.message_id);
@@ -4719,6 +4746,10 @@ async fn notify_turn_failure(state: &AppState, ended: turn_failure::TurnEnded) {
         // First, whatever is said about it below: a notice is held again too, and so is a message whose
         // sender has had enough notices.
         let held_until = usage_reset::hold_again(state, target_id, &m, &failure, ended.tool_calls);
+        // Patchbay won't deliver it again, so the sender may: before it hears of it, and also when it is told nothing.
+        if held_until.is_none() {
+            agent_messaging::forget_delivery(&m.id);
+        }
         // A notice that lands in a turn that then fails bounces nothing back: recognised by the
         // id it was sent under (its text reaches the agent wrapped, so the text alone can miss
         // it) and by its text for one that arrived unwrapped.
@@ -5528,7 +5559,8 @@ async fn package_local(state: &AppState, id: &str, kind: &str, have: Vec<String>
     if state.code.is_busy(id) {
         anyhow::bail!("the agent is in the middle of a turn; move the session once it finishes");
     }
-    state.code.set_moving(id, true);
+    let packaging = state.code.begin_packaging(id)
+        .ok_or_else(|| anyhow::anyhow!("this session is being moved to another computer"))?;
     // Tell the senders of queued peer messages, then let the agent flush its session files
     // before they're copied (pb-20261107-30).
     let deadline = std::time::Instant::now() + NOTICE_BUDGET;
@@ -5540,21 +5572,14 @@ async fn package_local(state: &AppState, id: &str, kind: &str, have: Vec<String>
     }).await?;
     let s = state.db.get_code_session(id)?.ok_or_else(|| anyhow::anyhow!("no such session"))?;
     let (dir, home, kind2) = (state.data_dir.clone(), agent_home(state), kind.to_owned());
-    let res = tokio::task::spawn_blocking(move || handoff::package(&dir, &home, &s, &kind2, &have)).await?;
-    match res {
-        Ok((out, meta)) => {
-            // Packed, so it goes; the senders are told while the session is still this computer's. A deadline
-            // of its own: packing may have taken longer than the first one.
-            let deadline = std::time::Instant::now() + NOTICE_BUDGET;
-            usage_reset::drop_waiting(state, id, "the session was moved to another computer", deadline).await;
-            let token = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            Ok(serde_json::json!({ "token": token, "meta": meta }))
-        }
-        Err(e) => {
-            state.code.set_moving(id, false);
-            Err(e)
-        }
-    }
+    let (out, meta) = tokio::task::spawn_blocking(move || handoff::package(&dir, &home, &s, &kind2, &have)).await??;
+    // Packed, so it goes; the senders are told while the session is still this computer's. A deadline
+    // of its own: packing may have taken longer than the first one.
+    let deadline = std::time::Instant::now() + NOTICE_BUDGET;
+    usage_reset::drop_waiting(state, id, "the session was moved to another computer", deadline).await;
+    let token = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    packaging.succeeded(token.clone());
+    Ok(serde_json::json!({ "token": token, "meta": meta }))
 }
 
 /// A name a mesh peer chose for a package folder or a file in it, as an ALLOW-LIST of the shape: 1 to 200
@@ -5958,6 +5983,7 @@ impl mesh::RpcHandler for MeshRpc {
                 if [token, name].iter().any(|x| !plain_package_name(x)) {
                     anyhow::bail!("bad name");
                 }
+                state.code.package_activity(token, true);
                 let path = handoff::outbox(&state.data_dir).join(token).join(name);
                 mesh::node::read_chunk(&state.data_dir, path, p["offset"].as_u64().unwrap_or(0)).await
             }
@@ -5965,9 +5991,9 @@ impl mesh::RpcHandler for MeshRpc {
                 let token = param(&p, "token")?;
                 if plain_package_name(token) {
                     let _ = tokio::fs::remove_dir_all(handoff::outbox(&state.data_dir).join(token)).await;
-                }
-                if p["moved"].as_bool() == Some(false) && token.starts_with("handoff-") {
-                    state.code.set_moving(&id()?, false);
+                    if let Some(moved) = p["moved"].as_bool() {
+                        state.code.package_activity(token, moved);
+                    }
                 }
                 Ok(Value::Null)
             }
@@ -6134,9 +6160,8 @@ impl mesh::RpcHandler for MeshRpc {
             if prev.as_deref() != Some(me.as_str()) {
                 continue;
             }
-            if state.code.is_moving(id) {
+            if state.code.clear_move(id) {
                 // We handed it over ourselves.
-                state.code.set_moving(id, false);
                 continue;
             }
             // Taken over elsewhere while we were away: keep whatever we did since, in the
