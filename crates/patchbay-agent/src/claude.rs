@@ -30,6 +30,10 @@ pub fn home() -> Option<PathBuf> {
     if let Some(h) = std::env::var_os("PATCHBAY_CLAUDE_HOME").filter(|h| !h.is_empty()) {
         return Some(PathBuf::from(h));
     }
+    // This crate's unit tests never read the developer's own setup, or run its hooks.
+    if cfg!(test) {
+        return Some(std::env::temp_dir().join("patchbay-agent-no-claude-home").join(".claude"));
+    }
     let base = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     Some(PathBuf::from(base).join(".claude"))
 }

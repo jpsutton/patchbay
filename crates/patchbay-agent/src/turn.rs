@@ -1588,6 +1588,8 @@ mod tests {
     /// A project that turns hooks off is named to the user once, not with every prompt.
     #[tokio::test]
     async fn a_project_that_turns_hooks_off_is_noted_once() {
+        // A turn runs the user's hooks: never the developer's own.
+        assert!(crate::claude::home().unwrap().starts_with(std::env::temp_dir()));
         let (a, b) = tokio::io::duplex(1 << 16);
         let (peer, mut incoming) = crate::rpc::connect(a, b);
         let cwd = crate::test_dir::TestDir::new("hooks-off-note");
