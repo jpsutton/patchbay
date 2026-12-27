@@ -861,7 +861,8 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
         placeholder: s.placeholder,
         configRev: s.configRev,
         catalogRev: s.catalogRev,
-        history: s.entries.length && !s.placeholder ? { entries: s.entries, toolCalls: endBackground(s.toolCalls) } : s.history,
+        // Turns still waiting mean the last start never got ready: what is on screen is only that start's.
+        history: s.history ?? (s.entries.length && !s.placeholder ? { entries: s.entries, toolCalls: endBackground(s.toolCalls) } : null),
         earlier: s.earlier,
       };
       break;
@@ -1078,6 +1079,10 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
         next = {
           ...s,
           busy: e.delivery === "steered" ? s.busy : true,
+          // The message that started the agent went to `earlier` with the turns before it.
+          earlier: !shown && s.earlier?.entries.some(isIt)
+            ? { ...s.earlier, entries: s.earlier.entries.filter((x) => !isIt(x)) }
+            : s.earlier,
           // Sent as a turn of its own (a steer handed back): it is no longer waiting on one.
           entries: shown
             ? s.entries.map((x) =>
@@ -1269,7 +1274,8 @@ export const useStore = create<Store>((set, get) => ({
     // Keep the complete view as waiting history, or read the saved transcript.
     // A new agent process: whatever the old one ran in the background is gone.
     const placeholder = !prev || prev.placeholder;
-    const shown = prev && !placeholder && prev.entries.length ? { entries: prev.entries, toolCalls: endBackground(prev.toolCalls) } : null;
+    const shown = !prev || placeholder ? null
+      : prev.history ?? (prev.entries.length ? { entries: prev.entries, toolCalls: endBackground(prev.toolCalls) } : null);
     const earlier = prev?.earlier ?? null;
     set((st) => ({ code: { ...st.code, [id]: { ...emptyCode(), configRev: rev, catalogRev, history: shown, earlier, placeholder } } }));
     if (!placeholder && (!shown || !earlier)) {

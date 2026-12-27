@@ -214,6 +214,39 @@ try {
     await settle();
     assertPlacement(false, notice);
   });
+  const exited = { type: "status", state: "exited", message: null };
+  const failedStart = [notice, { type: "error", message: "The agent did not start." }, exited];
+  // As the composer does it: the sending window shows the message before the agent starts.
+  const type = () => st().pushCodeEntry("s", { kind: "user", text: "new question", attachments: [], promptId: turn[0].promptId });
+  for (const [name, first] of [
+    ["failed start", failedStart],
+    ["agent that ended partway through its replay", [replay[0], exited]],
+  ]) {
+    for (const typed of [false, true]) {
+      await run(`${name}, then ${typed ? "a message" : "Restart"}`, async () => {
+        await open();
+        await start();
+        live(restarting, ...first);
+        if (typed) type();
+        else await start();
+        live(restarting, notice, ready(false), ...turn);
+      });
+    }
+  }
+  for (const loaded of [true, false]) {
+    for (const note of [[notice], []]) {
+      await run(`message to a stopped session, loaded=${loaded}, ${note.length ? "with" : "without"} a notice`, async () => {
+        await open();
+        type();
+        live(restarting, ...note, ready(loaded), ...turn);
+      });
+    }
+  }
+  await run("message to a stopped session that replays", async () => {
+    await open();
+    type();
+    live(restarting, ...replay, ready(true), ...turn);
+  });
   await run("no stored transcript", async () => {
     live(restarting, ready(false), ...turn);
     await settle();
