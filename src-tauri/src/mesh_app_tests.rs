@@ -12345,6 +12345,13 @@ async fn a_taken_over_launch_keeps_the_session() {
             }
         });
     }
+    /// Says when a future polled by hand can go on.
+    struct Woken(tokio::sync::Notify);
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
     let a = node("alpha-sched-takeover-launch");
     let cwd = a.dir.to_string_lossy().into_owned();
     let run = a.state.db.create_code_session(&cwd, None, "grok", "default").unwrap();
@@ -12363,11 +12370,29 @@ async fn a_taken_over_launch_keeps_the_session() {
         cmd = rx.recv() => assert!(matches!(cmd, Some(code::acp::AgentCmd::Cancel)), "the first command is the cancel"),
     }
     serve(rx, prompts.clone());
-    // The launch passes its re-check (the run is still open), then waits on admission.
+    // The launch passes its re-check (the run is still open), then waits on admission. The start is held until the
+    // launch is known to wait for it, so the next poll after it ends is the one that goes past the re-check.
+    let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    *a.state.code.before_second_gate.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = released.recv();
+    }));
     let launch = crate::scheduler::launch_run_session(&a.state, &run.id, &run.id, "the scheduled prompt".into(), format!("scheduled:t:{}", run.id));
     tokio::pin!(launch);
-    assert!(tokio::time::timeout(Duration::from_millis(100), &mut launch).await.is_err(), "the launch waits for Take over's admission lock");
-    let (_id, new_agent) = tokio::time::timeout(Duration::from_secs(1), started.recv()).await.expect("the launch started an agent").expect("channel open");
+    let t0 = std::time::Instant::now();
+    while entered.try_recv().is_err() {
+        assert!(t0.elapsed() < Duration::from_secs(20), "the launch never started its agent");
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut launch).await.is_err(), "the launch ended while its agent was starting");
+    }
+    let start_ended = Arc::new(Woken(tokio::sync::Notify::new()));
+    let waker = std::task::Waker::from(start_ended.clone());
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(launch.as_mut().poll(&mut cx).is_pending(), "the launch waits for its agent's start");
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), start_ended.0.notified()).await.expect("the start ends");
+    assert!(launch.as_mut().poll(&mut cx).is_pending(), "the launch waits for Take over's admission lock");
+    let (_id, new_agent) = started.try_recv().expect("the launch started an agent");
     serve(new_agent, prompts.clone());
     // The turn ends: Take over closes the run and releases admission; the launch's prompt is refused.
     a.state.code.set_busy(&run.id, false);
@@ -13014,24 +13039,35 @@ async fn a_call_over_a_relayed_link_waits_behind_few_sync_batches() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn changes_made_while_a_batch_is_on_its_way_all_arrive_in_the_next() {
     let (a, b, host) = held_pair("merge").await;
-    let ids: Vec<String> = (0..4).map(|_| a.state.db.create_conversation(None).unwrap().id).collect();
-    until("the chats arrive", 10, || ids.iter().all(|i| title_on(&b, i).is_some())).await;
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let before = host.applied();
-    host.cost(800);
-    a.state.db.update_conversation(&ids[0], Some("first"), None, None).unwrap();
-    until("the first batch is being applied", 5, || title_on(&b, &ids[0]).as_deref() == Some("first")).await;
-    // Each far enough from the last that the watcher sees it as a change of its own.
-    for id in &ids[1..] {
-        a.state.db.update_conversation(id, Some("held"), None, None).unwrap();
-        tokio::time::sleep(Duration::from_millis(170)).await;
+    // A round counts only when its last change was saved while the first batch was still on its way: before it was
+    // applied, and before the sender stops waiting for it (`SYNC_ACK_WAIT`, 1 s in tests).
+    for _ in 0..8 {
+        let ids: Vec<String> = (0..4).map(|_| a.state.db.create_conversation(None).unwrap().id).collect();
+        until("the chats arrive", 10, || ids.iter().all(|i| title_on(&b, i).is_some())).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let before = host.applied();
+        host.cost(800);
+        let t0 = std::time::Instant::now();
+        a.state.db.update_conversation(&ids[0], Some("first"), None, None).unwrap();
+        until("the first batch is being applied", 5, || title_on(&b, &ids[0]).as_deref() == Some("first")).await;
+        let mut in_time = false;
+        // Each far enough from the last that the watcher sees it as a change of its own.
+        for id in &ids[1..] {
+            a.state.db.update_conversation(id, Some("held"), None, None).unwrap();
+            in_time = host.applied() == before && t0.elapsed() < Duration::from_secs(1);
+            tokio::time::sleep(Duration::from_millis(170)).await;
+        }
+        host.cost(0);
+        until("the rest arrives", 10, || ids[1..].iter().all(|i| title_on(&b, i).as_deref() == Some("held"))).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let batches = host.applied() - before;
+        println!("PROBE merge: batches={batches} in_time={in_time}");
+        if in_time {
+            assert_eq!(batches, 2, "one batch for the first change, one for the three made meanwhile");
+            return;
+        }
     }
-    host.cost(0);
-    until("the rest arrives", 10, || ids[1..].iter().all(|i| title_on(&b, i).as_deref() == Some("held"))).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let batches = host.applied() - before;
-    println!("PROBE merge: batches={batches}");
-    assert_eq!(batches, 2, "one batch for the first change, one for the three made meanwhile");
+    panic!("test setup: no round saved its changes while the first batch was on its way");
 }
 
 /// A first sync of several batches arrives whole, with a change made while it runs.
