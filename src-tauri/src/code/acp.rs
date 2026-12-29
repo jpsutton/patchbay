@@ -5278,7 +5278,7 @@ for line in sys.stdin:
             err(i, "Authentication required")
     elif meth == "session/set_config_option" and cursor:
         key, value = p["configId"], p["value"]
-        with open("received.txt", "a") as f:
+        with open("received.txt", "a", newline="\n") as f:
             f.write(key + "=" + value + "\n")
         offered = [o["value"] for opt in cursor_options() if opt["id"] == key for o in opt["options"]]
         if value not in offered or (key == "model" and "--refuse-model" in sys.argv):
