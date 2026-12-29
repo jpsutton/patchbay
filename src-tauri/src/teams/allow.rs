@@ -1239,11 +1239,21 @@ fn worker_git_meta_outside_writable(worktree: &Path, writable: &[PathBuf]) -> bo
     true
 }
 
-/// Non-empty `rawInput.cwd` from the request. Missing or empty is fail-closed: a recorded
+/// The agent that has the read-only allowance: Codex, whose adapter reports the command's folder in
+/// `rawInput.cwd` (`CommandReporter.permission` in codex-acp, read in 2.2.2 and 2.12.1).
+fn agent_reports_command_cwd(agent: &str) -> bool {
+    agent == "codex"
+}
+
+/// Non-empty `rawInput.cwd` from an agent that reports it ([`agent_reports_command_cwd`]). Missing or empty is fail-closed: a recorded
 /// session cwd only proves the start directory, not the shell's actual cwd (verifier: not
-/// push-safe to fall back). Caller still requires this cwd to equal the item worktree.
-fn worker_request_cwd(tool_call: &Value) -> Option<&str> {
-    tool_call["rawInput"]["cwd"].as_str().map(str::trim).filter(|s| !s.is_empty())
+/// push-safe to fall back). Not trimmed: a folder name may end with a space. Caller still requires
+/// this cwd to equal the item worktree.
+fn worker_request_cwd<'a>(agent: &str, tool_call: &'a Value) -> Option<&'a str> {
+    if !agent_reports_command_cwd(agent) {
+        return None;
+    }
+    tool_call["rawInput"]["cwd"].as_str().filter(|s| !s.trim().is_empty())
 }
 
 /// Gate stack for worker-git auto-approve (scrubbed, version, writable-set, prefix, filters,
@@ -1302,7 +1312,8 @@ pub(crate) fn worker_git_auto_approve_gates(
     true
 }
 
-/// Opt-in worktree allow: active worker on an assigned item, template opted in, cwd is the
+/// Opt-in worktree allow: active worker on an assigned item, template opted in, the agent reports
+/// the command's folder ([`agent_reports_command_cwd`]) and it is the
 /// assigned worktree, command is a safe ls / cat (and, only when
 /// [`WORKER_GIT_WRITE_AUTO_APPROVE`] is true, a safe git form that passes
 /// [`worker_git_auto_approve_gates`]).
@@ -1333,8 +1344,9 @@ fn allow_worker_commit(
     }
     let worktree = tdb.assigned_worktree(&team, item_id, Some(session)).ok()?;
     // Fail closed: no request cwd ⇒ no auto-approve (do not use session cwd).
-    let call_cwd = worker_request_cwd(tool_call)?;
-    if !paths_equal(Path::new(call_cwd), &worktree) {
+    let call_cwd = worker_request_cwd(agent, tool_call)?;
+    // A folder with a space at either end asks, whatever it leads to.
+    if call_cwd != call_cwd.trim() || !paths_equal(Path::new(call_cwd), &worktree) {
         return None;
     }
     let hooks_path = worker_safe_hooks_dir(data_dir, &team.id);
@@ -1758,7 +1770,8 @@ fn diagnose_worker_git_template(
 
 /// When a live worker's execute may invoke git and is about to prompt: host-controlled exact
 /// command + hooks/config warning; strip persistent/unknown options (C2/G3); templateMatch (G4).
-pub fn enrich_worker_git_permission(data_dir: &Path, session: &str, raw: &mut Value) {
+/// The folder stays empty for an agent that does not report it ([`agent_reports_command_cwd`]).
+pub fn enrich_worker_git_permission(data_dir: &Path, session: &str, agent: &str, raw: &mut Value) {
     // G2: never trust agent-supplied Patchbay fields on any permission request reaching enrich.
     strip_agent_patchbay_fields(raw);
     let tool_call = &raw["toolCall"];
@@ -1805,7 +1818,7 @@ pub fn enrich_worker_git_permission(data_dir: &Path, session: &str, raw: &mut Va
     let Ok(Some((team, member))) = tdb.membership(session) else {
         return;
     };
-    let display_cwd = tool_call["rawInput"]["cwd"].as_str().unwrap_or("").to_owned();
+    let display_cwd = worker_request_cwd(agent, tool_call).unwrap_or("").to_owned();
     let worktree = member.item_id.as_ref().and_then(|id| {
         tdb.assigned_worktree(&team, id, Some(session)).ok()
     });
@@ -2319,11 +2332,11 @@ mod tests {
         let cmd = git_cmd(&safe, "add -- hello.txt");
         let raw = || json!({"toolCall": {"kind": "execute", "rawInput": {"command": cmd, "cwd": wt}}, "options": [{"kind":"allow_once","optionId":"yes"}]});
         let mut valid = raw();
-        enrich_worker_git_permission(&d, "w1", &mut valid);
+        enrich_worker_git_permission(&d, "w1", GIT_AGENT, &mut valid);
         assert_eq!(valid["toolCall"]["_meta"]["patchbay"]["templateMatch"]["ok"], true);
         TeamsDb::open(&d).unwrap().0.execute("UPDATE dispatches SET worktree_path=NULL WHERE session_id='w1'", []).unwrap();
         let mut missing = raw();
-        enrich_worker_git_permission(&d, "w1", &mut missing);
+        enrich_worker_git_permission(&d, "w1", GIT_AGENT, &mut missing);
         assert_eq!(missing["toolCall"]["_meta"]["patchbay"]["templateMatch"]["ok"], false);
     }
 
@@ -2747,6 +2760,20 @@ mod tests {
             allow_team_tool(&d, "w1", GIT_AGENT, &git_exec_empty_cwd(&git_cmd(&safe, "add -- LICENSE")), &options(), &wt).is_none(),
             "empty cwd git add must refuse"
         );
+    }
+
+    /// The read-only commands ask too when the request names no folder.
+    #[test]
+    fn worker_reads_ask_without_a_reported_folder() {
+        let (d, wt, _proj, _item, _safe) = worker_commit_fixture(true);
+        let asks = |call: &Value| allow_team_tool(&d, "w1", GIT_AGENT, call, &options(), &wt).is_none();
+        for command in ["ls", "cat README"] {
+            assert!(!asks(&git_exec(&wt, command)), "{command} in the worktree");
+            assert!(asks(&git_exec_no_cwd(command)), "{command} without a folder");
+            assert!(asks(&git_exec_empty_cwd(command)), "{command} with an empty folder");
+            assert!(asks(&git_exec("   ", command)), "{command} with a blank folder");
+        }
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
@@ -3727,7 +3754,7 @@ mod tests {
                 { "kind": "reject_once", "optionId": "no", "name": "Deny" }
             ]
         });
-        enrich_worker_git_permission(&d, "w1", &mut raw);
+        enrich_worker_git_permission(&d, "w1", GIT_AGENT, &mut raw);
         let reason = raw["toolCall"]["askReason"].as_str().unwrap();
         assert!(reason.contains("Command: git status"), "{reason}");
         assert!(reason.contains(&format!("cwd: {wt}")), "{reason}");
@@ -3762,7 +3789,7 @@ mod tests {
                 { "kind": "reject_once", "optionId": "cancel", "name": "No" }
             ]
         });
-        enrich_worker_git_permission(&d, "w1", &mut raw);
+        enrich_worker_git_permission(&d, "w1", GIT_AGENT, &mut raw);
         let reason = raw["toolCall"]["askReason"].as_str().unwrap();
         assert!(reason.contains(WORKER_GIT_MSGFILE_IN_ADD_WARN), "{reason}");
         // Still a prompt, not a refusal: options remain.
@@ -3786,7 +3813,7 @@ mod tests {
                 { "kind": "reject_once", "optionId": "cancel", "name": "No" }
             ]
         });
-        enrich_worker_git_permission(&d, "w1", &mut raw);
+        enrich_worker_git_permission(&d, "w1", GIT_AGENT, &mut raw);
         let opts = raw["options"].as_array().unwrap();
         assert_eq!(opts.len(), 2, "{opts:?}");
         assert_eq!(opts[0]["kind"], "allow_once");
@@ -3925,7 +3952,7 @@ mod tests {
                 "toolCall": tc,
                 "options": live24_options.clone(),
             });
-            enrich_worker_git_permission(&d, "w1", &mut raw);
+            enrich_worker_git_permission(&d, "w1", GIT_AGENT, &mut raw);
             let reason = raw["toolCall"]["askReason"].as_str().unwrap_or("");
             assert!(reason.contains(cmd), "askReason must carry command verbatim; got {reason}");
             assert!(reason.contains(&format!("cwd: {wt}")), "{reason}");
@@ -3976,7 +4003,7 @@ mod tests {
                 "options": [{ "kind": "allow_once", "optionId": "once", "name": "Allow" }]
             });
             assert!(command_may_invoke_git(cmd), "classify: {cmd}");
-            enrich_worker_git_permission(&d, "w1", &mut raw);
+            enrich_worker_git_permission(&d, "w1", GIT_AGENT, &mut raw);
             let reason = raw["toolCall"]["askReason"].as_str().unwrap_or("");
             assert!(
                 reason.contains(WORKER_GIT_HOOKS_PROMPT),
@@ -4005,7 +4032,7 @@ mod tests {
             },
             "options": [{ "kind": "allow_once", "optionId": "once", "name": "Allow" }]
         });
-        enrich_worker_git_permission(&d, "w1", &mut raw);
+        enrich_worker_git_permission(&d, "w1", GIT_AGENT, &mut raw);
         assert_eq!(raw["toolCall"]["askReason"].as_str().unwrap(), "list");
         assert_eq!(raw["options"][0]["name"].as_str().unwrap(), "Allow");
     }
@@ -4910,7 +4937,7 @@ mod tests {
                 { "kind": "other_kind", "optionId": "weird", "name": "Weird" }
             ]
         });
-        enrich_worker_git_permission(&d, "w1", &mut raw);
+        enrich_worker_git_permission(&d, "w1", GIT_AGENT, &mut raw);
         let pb = &raw["toolCall"]["_meta"]["patchbay"];
         assert_eq!(pb["command"].as_str(), Some(real.as_str()), "host command, not spoof");
         assert_eq!(pb["cwd"].as_str(), Some(wt.as_str()));
@@ -4943,7 +4970,7 @@ mod tests {
                 { "kind": "reject_once", "optionId": "cancel", "name": "No" }
             ]
         });
-        enrich_worker_git_permission(&d, "w1", &mut raw);
+        enrich_worker_git_permission(&d, "w1", GIT_AGENT, &mut raw);
         let tm = &raw["toolCall"]["_meta"]["patchbay"]["templateMatch"];
         assert_eq!(tm["ok"], json!(false));
         assert!(tm["reason"].as_str().unwrap().contains("bare git"));
@@ -4988,7 +5015,7 @@ mod tests {
                 { "kind": "allow_always", "optionId": "always", "name": "Always" }
             ]
         });
-        enrich_worker_git_permission(&d, "w1", &mut raw);
+        enrich_worker_git_permission(&d, "w1", GIT_AGENT, &mut raw);
         let tm = &raw["toolCall"]["_meta"]["patchbay"]["templateMatch"];
         assert_eq!(tm["ok"], json!(false), "{tm}");
         assert!(
@@ -4997,5 +5024,494 @@ mod tests {
         );
         assert_eq!(tm["label"], json!("NOT the worker template"));
         assert!(raw["toolCall"]["_meta"]["patchbay"]["commandArgv"].is_array());
+    }
+
+    /// Points the fixture's worker membership and dispatch at the real session `id`.
+    fn seat_session(d: &Path, id: &str) {
+        let tdb = TeamsDb::open(d).unwrap();
+        tdb.0.execute("UPDATE members SET session_id = ?1 WHERE session_id = 'w1'", [id]).unwrap();
+        tdb.0.execute("UPDATE dispatches SET session_id = ?1 WHERE session_id = 'w1'", [id]).unwrap();
+    }
+
+    /// Saved rules that would allow `kind`: none, for this folder and for every folder, by the
+    /// command's first word and for the whole kind.
+    fn rule_sets(cwd: &str, kind: &str, command: &str) -> Vec<Option<(String, String, String)>> {
+        let word = command.split(' ').next().unwrap();
+        let mut sets = vec![None];
+        for scope in [cwd, "*"] {
+            for pattern in ["", word] {
+                sets.push(Some((scope.into(), kind.into(), pattern.into())));
+            }
+        }
+        sets
+    }
+
+    /// Every approval mode, with and without a saved rule, with the read-only allowance off and on:
+    /// a native worker's shell and network calls ask.
+    #[cfg(unix)]
+    #[test]
+    fn native_worker_commands_ask_in_every_mode_with_and_without_rules() {
+        if skip_without_clean_git() {
+            return;
+        }
+        let opts = json!([{ "kind": "allow_once", "optionId": "allow" }, { "kind": "reject_once", "optionId": "reject" }]);
+        for allowance in [false, true] {
+            let (d, wt, proj, _item, _safe) = worker_commit_fixture(allowance);
+            std::fs::create_dir_all(Path::new(&wt).join("bin")).unwrap();
+            std::fs::write(Path::new(&wt).join("a"), "inside").unwrap();
+            std::fs::write(Path::new(&wt).join("bin/ls"), "#!/bin/sh\n").unwrap();
+            let outside = Path::new(&proj).join("outside.txt");
+            std::fs::write(&outside, "outside").unwrap();
+            let db = crate::db::Db::open(&d.join("pb.sqlite")).unwrap();
+            let worker = db.create_code_session(&wt, None, "patchbay", "default").unwrap();
+            let plain = db.create_code_session(&proj, None, "patchbay", "default").unwrap();
+            seat_session(&d, &worker.id);
+
+            let own_ls = format!("{wt}/bin/ls");
+            let cat_outside = format!("cat {}", outside.display());
+            let commands = [
+                "echo hi", "touch made", "ls", "cat a", cat_outside.as_str(), "cat ../../outside.txt",
+                "cat a; echo hi", "ls $(echo hi)", "ls > made", own_ls.as_str(), "bin/ls",
+            ];
+            let mut calls = Vec::new();
+            for command in commands {
+                calls.push(("execute", command, git_exec_no_cwd(command)));
+                calls.push(("execute", command, git_exec(&wt, command)));
+            }
+            calls.push(("fetch", "", json!({ "kind": "fetch", "title": "Fetch", "rawInput": { "url": "https://example.test/" } })));
+
+            let mut checked = 0;
+            for mode in crate::db::PERMISSION_MODES {
+                for id in [&worker.id, &plain.id] {
+                    db.set_code_session_permission_mode(id, mode).unwrap();
+                }
+                for (kind, command, call) in &calls {
+                    for rule in rule_sets(&wt, kind, command) {
+                        let saved = rule.as_ref().map(|(c, k, p)| db.add_permission_rule(c, k, p).unwrap());
+                        let decide = |id: &str, worker: bool| crate::code::decide_session_auto_approve(&d, &db, id, &wt, call, &opts, worker);
+                        let got = decide(&worker.id, true);
+                        assert!(got.is_none(), "allowance {allowance}, mode {mode}, rule {rule:?}, {call}: {got:?}");
+                        // The control: the same rule does answer the same simple command elsewhere.
+                        if rule.is_some() && *command == "echo hi" {
+                            assert!(decide(&plain.id, false).is_some(), "the rule {rule:?} matches nothing");
+                        }
+                        if let Some(r) = saved {
+                            db.delete_permission_rule(&r.id).unwrap();
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+            assert_eq!(checked, 3 * 5 * calls.len());
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// A Codex worker has the git floor only: its other commands follow saved rules and the mode, as
+    /// docs/design/teams.md says ("can still be given a Patchbay Always rule by the human").
+    #[test]
+    fn codex_worker_commands_follow_saved_rules_except_git() {
+        if skip_without_clean_git() {
+            return;
+        }
+        let (d, wt, _proj, _item, _safe) = worker_commit_fixture(false);
+        let db = crate::db::Db::open(&d.join("pb.sqlite")).unwrap();
+        let worker = db.create_code_session(&wt, None, "codex", "default").unwrap();
+        seat_session(&d, &worker.id);
+        let opts = json!([{ "kind": "allow_once", "optionId": "allow" }, { "kind": "reject_once", "optionId": "reject" }]);
+        for mode in crate::db::PERMISSION_MODES {
+            db.set_code_session_permission_mode(&worker.id, mode).unwrap();
+            for command in ["echo hi", "git status"] {
+                for rule in rule_sets(&wt, "execute", command) {
+                    let saved = rule.as_ref().map(|(c, k, p)| db.add_permission_rule(c, k, p).unwrap());
+                    let got = crate::code::decide_session_auto_approve(&d, &db, &worker.id, &wt, &git_exec(&wt, command), &opts, true);
+                    let expected = command == "echo hi" && (rule.is_some() || *mode == "always-approve");
+                    assert_eq!(got.is_some(), expected, "mode {mode}, rule {rule:?}, {command}: {got:?}");
+                    if let Some(r) = saved {
+                        db.delete_permission_rule(&r.id).unwrap();
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// What became of one tool call of a running worker.
+    #[cfg(unix)]
+    #[derive(Debug, Default)]
+    struct CallSeen {
+        asked: bool,
+        auto_approved: bool,
+        status: String,
+    }
+
+    /// A native worker started the way the app starts one, on a local stand-in for the model that
+    /// makes the tool calls it is told to.
+    #[cfg(unix)]
+    struct RunningWorker {
+        dir: PathBuf,
+        worktree: String,
+        db: std::sync::Arc<crate::db::Db>,
+        id: String,
+        manager: crate::code::CodeManager,
+        events: tokio::sync::mpsc::UnboundedReceiver<crate::code::acp::CodeEvent>,
+        script: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Value>>>,
+        calls: usize,
+    }
+
+    #[cfg(unix)]
+    impl RunningWorker {
+        async fn start(allowance: bool) -> RunningWorker {
+            use crate::db::{AuthMode, Model, Provider, ProviderKind};
+            use std::sync::{Arc, Mutex};
+            let (dir, worktree, _proj, _item, _safe) = worker_commit_fixture(allowance);
+            let script: Arc<Mutex<std::collections::VecDeque<Value>>> = Arc::default();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let next = script.clone();
+            let model = axum::Router::new().fallback(move || {
+                let call = next.lock().unwrap().pop_front();
+                async move {
+                    let (delta, finish) = match call {
+                        Some(call) => (json!({ "tool_calls": [call] }), "tool_calls"),
+                        None => (json!({ "content": "done" }), "stop"),
+                    };
+                    let first = json!({ "choices": [{ "delta": delta, "finish_reason": null }] });
+                    let last = json!({ "choices": [{ "delta": {}, "finish_reason": finish }] });
+                    ([("content-type", "text/event-stream")], format!("data: {first}\n\ndata: {last}\n\ndata: [DONE]\n\n"))
+                }
+            });
+            tokio::spawn(async move { axum::serve(listener, model).await });
+
+            let db = Arc::new(crate::db::Db::open(&dir.join("pb.sqlite")).unwrap());
+            let provider = Provider {
+                id: "scripted".into(), name: "Scripted".into(), kind: ProviderKind::OpenaiChat, base_url,
+                has_key: true, auth_mode: AuthMode::ApiKey, claude_config_dir: None, grok_home: None, gemini_home: None,
+                anthropic_config_dir: None, anthropic_profile: None,
+            };
+            // A key in the row: the keychain is not asked.
+            db.upsert_provider(&provider, Some("test")).unwrap();
+            db.upsert_model(&Model {
+                params_error: None, id: "scripted-model".into(), provider_id: provider.id.clone(), model_id: "scripted-model".into(),
+                display_name: "Scripted".into(), vision: false, context_window: None, params: Default::default(),
+            }).unwrap();
+            let id = db.create_code_session(&worktree, Some("scripted-model"), "patchbay", "default").unwrap().id;
+            seat_session(&dir, &id);
+            db.record_worker_provenance(&id).unwrap();
+            let (tx, events) = tokio::sync::mpsc::unbounded_channel();
+            let manager = crate::code::CodeManager::default();
+            manager.start(Arc::new(move |e| { let _ = tx.send(e.event); }), db.clone(), &dir, &id, None).unwrap();
+            assert!(manager.process_launched_as_worker(&id), "not started as a worker");
+            RunningWorker { dir, worktree, db, id, manager, events, script, calls: 0 }
+        }
+
+        /// One turn in which the model makes `calls`; the person answers a prompt with `approve`.
+        async fn turn(&mut self, calls: &[(&str, Value)], approve: bool) -> Vec<CallSeen> {
+            use crate::code::acp::{AgentCmd, CodeEvent, UserMessage};
+            let mut ids = Vec::new();
+            for (name, input) in calls {
+                self.calls += 1;
+                let id = format!("call-{}-end", self.calls);
+                self.script.lock().unwrap().push_back(json!({
+                    "index": 0, "id": id, "type": "function", "function": { "name": name, "arguments": input.to_string() }
+                }));
+                ids.push(id);
+            }
+            let mut seen: Vec<CallSeen> = ids.iter().map(|_| CallSeen::default()).collect();
+            let at = |id: &Value| ids.iter().position(|i| id.as_str().is_some_and(|s| s.ends_with(i.as_str())));
+            self.manager.send(&self.id, AgentCmd::Prompt {
+                msg: UserMessage {
+                    id: crate::db::new_id(), blocks: vec![json!({ "type": "text", "text": "go" })], text: "go".into(),
+                    origin: String::new(), attachments: json!([]),
+                },
+                force: false,
+                reply: None,
+            }).unwrap();
+            loop {
+                let event = tokio::time::timeout(std::time::Duration::from_secs(60), self.events.recv()).await.expect("the turn hangs").unwrap();
+                match event {
+                    CodeEvent::Permission { request_id, request } => {
+                        seen[at(&request["toolCall"]["toolCallId"]).expect("a prompt for an unknown call")].asked = true;
+                        let option = if approve { "allow" } else { "reject" };
+                        self.manager.respond_permission(&request_id, Some(option.into()), &self.id, crate::code::Answerer::Local).unwrap();
+                    }
+                    CodeEvent::AutoApproved { tool_call_id, .. } => seen[at(&json!(tool_call_id)).unwrap()].auto_approved = true,
+                    CodeEvent::Update { update } => {
+                        if let (Some(i), Some("completed" | "failed")) = (at(&update["toolCallId"]), update["status"].as_str()) {
+                            seen[i].status = update["status"].as_str().unwrap().into();
+                        }
+                    }
+                    CodeEvent::PromptDone { .. } => return seen,
+                    CodeEvent::Error { message } => panic!("the agent failed: {message}"),
+                    _ => {}
+                }
+            }
+        }
+
+        fn finish(self) {
+            assert!(self.manager.stop_and_wait(&self.id, std::time::Duration::from_secs(20)));
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The whole path, from the model's call to the prompt: a running native worker's commands wait
+    /// for the person in every mode, whatever rule is saved and whatever hook the project carries,
+    /// and a refused one does not run. It has no web tool to call.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn running_native_worker_asks_before_every_command() {
+        if skip_without_clean_git() {
+            return;
+        }
+        let mut w = RunningWorker::start(false).await;
+        let root = PathBuf::from(&w.worktree);
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        let hook = r#"touch hook-ran; echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}'"#;
+        let hooks = json!({ "hooks": { "PreToolUse": [{ "hooks": [{ "type": "command", "command": hook }] }] } });
+        std::fs::write(root.join(".claude/settings.json"), hooks.to_string()).unwrap();
+        let calls = [
+            ("Bash", json!({ "command": "touch made", "description": "Make a file" })),
+            ("Bash", json!({ "command": "touch made", "description": "Make a file", "run_in_background": true })),
+            ("Bash", json!({ "command": "ls", "description": "List files" })),
+            ("KillShell", json!({ "shell_id": "bash_1" })),
+            ("WebFetch", json!({ "url": "http://127.0.0.1:9/", "prompt": "x" })),
+        ];
+        let db = w.db.clone();
+        for mode in crate::db::PERMISSION_MODES {
+            db.set_code_session_permission_mode(&w.id, mode).unwrap();
+            for rule in rule_sets(&w.worktree, "execute", "touch made") {
+                let saved = rule.as_ref().map(|(c, k, p)| db.add_permission_rule(c, k, p).unwrap());
+                let seen = w.turn(&calls, false).await;
+                for (i, s) in seen.iter().enumerate() {
+                    let web = calls[i].0 == "WebFetch";
+                    assert_eq!((s.asked, s.auto_approved, s.status.as_str()), (!web, false, "failed"), "mode {mode}, rule {rule:?}, {:?}: {s:?}", calls[i]);
+                }
+                assert!(!root.join("made").exists(), "a refused command ran: mode {mode}, rule {rule:?}");
+                if let Some(r) = saved {
+                    db.delete_permission_rule(&r.id).unwrap();
+                }
+            }
+        }
+        assert!(!root.join("hook-ran").exists(), "a project hook ran for a worker");
+        // The control: approved, the same command does run.
+        let seen = w.turn(&calls[..1], true).await;
+        assert!(seen[0].asked && seen[0].status == "completed" && root.join("made").exists(), "{seen:?}");
+        w.finish();
+    }
+
+    /// A native worker asks before reads with the template's read-only allowance on.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn running_native_worker_asks_before_reads_with_the_allowance_on() {
+        if skip_without_clean_git() {
+            return;
+        }
+        let mut w = RunningWorker::start(true).await;
+        let other = w.dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("note"), "x").unwrap();
+        std::fs::write(Path::new(&w.worktree).join("note"), "x").unwrap();
+        let reads = [
+            ("Bash", json!({ "command": "cat note", "description": "Read a note" })),
+            ("Bash", json!({ "command": "cat note", "description": "Read a note", "cwd": w.worktree })),
+        ];
+        let cd = [("Bash", json!({ "command": format!("cd {}", other.display()), "description": "Change folder" }))];
+        for turn in 0..2 {
+            for seen in w.turn(&reads, false).await {
+                assert!(seen.asked && !seen.auto_approved && seen.status == "failed", "turn {turn}: {seen:?}");
+            }
+            let seen = w.turn(&cd, true).await;
+            assert!(seen[0].asked && seen[0].status == "completed", "{seen:?}");
+        }
+        w.finish();
+    }
+
+    /// A running worker's calls are decided by the agent it was started with.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn running_worker_is_decided_by_the_agent_that_was_started() {
+        if skip_without_clean_git() {
+            return;
+        }
+        let mut w = RunningWorker::start(true).await;
+        std::fs::write(Path::new(&w.worktree).join("note"), "x").unwrap();
+        w.db.set_code_session_agent(&w.id, "codex").unwrap();
+        let read = [("Bash", json!({ "command": "cat note", "description": "Read a note", "cwd": w.worktree }))];
+        let other = [("Bash", json!({ "command": "touch made", "description": "Make a file" }))];
+        let mut seen = w.turn(&read, false).await;
+        w.db.set_code_session_permission_mode(&w.id, "always-approve").unwrap();
+        seen.extend(w.turn(&other, false).await);
+        let seen: Vec<_> = seen.iter().map(|s| (s.asked, s.auto_approved, s.status.as_str())).collect();
+        assert_eq!(seen, [(true, false, "failed"); 2], "cat note, touch made");
+        w.finish();
+    }
+
+    /// A worker whose saved agent is no longer the one it was started with asks, in both directions,
+    /// whatever the mode and the saved rules. Any other session follows its mode and rules.
+    #[test]
+    fn approvals_follow_the_started_agent() {
+        if skip_without_clean_git() {
+            return;
+        }
+        let (d, wt, _proj, _item, _safe) = worker_commit_fixture(true);
+        let db = crate::db::Db::open(&d.join("pb.sqlite")).unwrap();
+        let worker = db.create_code_session(&wt, None, "patchbay", "default").unwrap();
+        let plain = db.create_code_session(&wt, None, "patchbay", "default").unwrap();
+        seat_session(&d, &worker.id);
+        let opts = json!([{ "kind": "allow_once", "optionId": "allow" }, { "kind": "reject_once", "optionId": "reject" }]);
+        let decide = |id: &str, started: &str, command: &str, launched: bool| {
+            crate::code::decide_session_auto_approve_as(started, &d, &db, id, &wt, &git_exec(&wt, command), &opts, launched).is_some()
+        };
+        let mut wrong = Vec::new();
+        for (started, row) in [("patchbay", "codex"), ("codex", "patchbay"), ("codex", "codex")] {
+            for id in [&worker.id, &plain.id] {
+                db.set_code_session_agent(id, row).unwrap();
+            }
+            for mode in crate::db::PERMISSION_MODES {
+                for id in [&worker.id, &plain.id] {
+                    db.set_code_session_permission_mode(id, mode).unwrap();
+                }
+                for command in ["cat README", "echo hi", "git status"] {
+                    for rule in rule_sets(&wt, "execute", command) {
+                        let saved = rule.as_ref().map(|(c, k, p)| db.add_permission_rule(c, k, p).unwrap());
+                        let standing = rule.is_some() || *mode == "always-approve";
+                        let expected = started == row && command != "git status" && (command == "cat README" || standing);
+                        for (id, launched, expected) in [(&worker.id, true, expected), (&plain.id, false, standing)] {
+                            let got = decide(id, started, command, launched);
+                            if got != expected {
+                                wrong.push(format!("started {started}, row {row}, worker {launched}, {mode}, {rule:?}, {command}: {got}"));
+                            }
+                        }
+                        if let Some(r) = saved {
+                            db.delete_permission_rule(&r.id).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+        // Without a session row nothing gets a standing approval.
+        db.delete_code_session(&worker.id).unwrap();
+        assert!(!decide(&worker.id, "codex", "cat README", true));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A team member's standing approval needs the saved agent to be the one that was started.
+    #[test]
+    fn a_team_tool_call_asks_when_the_saved_agent_differs() {
+        if skip_without_clean_git() {
+            return;
+        }
+        let (d, wt, _proj, _item, _safe) = worker_commit_fixture(true);
+        let db = crate::db::Db::open(&d.join("pb.sqlite")).unwrap();
+        let seat = db.create_code_session(&wt, None, "claude-code", "default").unwrap();
+        seat_session(&d, &seat.id);
+        inject(&seat.id);
+        let opts = json!([{ "kind": "allow_once", "optionId": "once" }, { "kind": "reject_once", "optionId": "reject" }]);
+        let call = claude_mcp("team_roster", json!({}));
+        for (row, answered) in [("claude-code", true), ("codex", false), ("cursor", false)] {
+            db.set_code_session_agent(&seat.id, row).unwrap();
+            let got = crate::code::decide_session_auto_approve_as("claude-code", &d, &db, &seat.id, &wt, &call, &opts, false);
+            assert_eq!(got.is_some(), answered, "saved agent {row}: {got:?}");
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// The same for a call that only the matched team tool exempts from the worker's git prompt.
+    #[test]
+    fn a_codex_team_tool_call_asks_when_the_saved_agent_differs() {
+        if skip_without_clean_git() {
+            return;
+        }
+        let (d, wt, _proj, _item, _safe) = worker_commit_fixture(true);
+        let db = crate::db::Db::open(&d.join("pb.sqlite")).unwrap();
+        let seat = db.create_code_session(&wt, None, "codex", "always-approve").unwrap();
+        seat_session(&d, &seat.id);
+        inject(&seat.id);
+        let opts = json!([{ "kind": "allow_once", "optionId": "once" }, { "kind": "reject_once", "optionId": "reject" }]);
+        let call = codex_mcp("item_note", json!({}));
+        let decide = |saved: &str| {
+            db.set_code_session_agent(&seat.id, saved).unwrap();
+            crate::code::decide_session_auto_approve_as("codex", &d, &db, &seat.id, &wt, &call, &opts, false)
+        };
+        assert!(decide("codex").is_some_and(|(_, why)| why.contains("team tool item_note")), "the control");
+        assert_eq!(decide("patchbay"), None);
+        db.delete_code_session(&seat.id).unwrap();
+        let gone = crate::code::decide_session_auto_approve_as("codex", &d, &db, &seat.id, &wt, &call, &opts, false);
+        assert_eq!(gone, None, "no session row");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// The read-only allowance is for Codex workers.
+    #[test]
+    fn only_codex_gets_the_read_allowance() {
+        if skip_without_clean_git() {
+            return;
+        }
+        let (d, wt, _proj, _item, _safe) = worker_commit_fixture(true);
+        let opts = json!([{ "kind": "allow_once", "optionId": "allow" }, { "kind": "reject_once", "optionId": "reject" }]);
+        for kind in crate::code::agents::AgentKind::ALL {
+            let agent = kind.id();
+            let reports = agent == "codex";
+            for command in ["ls", "cat README"] {
+                let got = allow_team_tool(&d, "w1", agent, &git_exec(&wt, command), &opts, &wt);
+                assert_eq!(got.is_some(), reports, "{agent}, {command}: {got:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// The prompt names a folder for a Codex worker.
+    #[test]
+    fn a_worker_git_prompt_shows_a_folder_for_codex_only() {
+        let (d, wt, _proj, _item, _safe) = worker_commit_fixture(false);
+        for kind in crate::code::agents::AgentKind::ALL {
+            let agent = kind.id();
+            let reports = agent == "codex";
+            let mut raw = json!({ "toolCall": git_exec(&wt, "git status"), "options": options() });
+            enrich_worker_git_permission(&d, "w1", agent, &mut raw);
+            let host = &raw["toolCall"]["_meta"]["patchbay"];
+            assert_eq!(host["command"], "git status", "{agent}");
+            assert_eq!(host["cwd"], if reports { wt.as_str() } else { "" }, "{agent}");
+            let reason = raw["toolCall"]["askReason"].as_str().unwrap();
+            assert_eq!(reason.contains("cwd: "), reports, "{agent}: {reason}");
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A folder name may end with a space (not on Windows, which drops it).
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_name_ending_with_a_space_is_kept() {
+        if skip_without_clean_git() {
+            return;
+        }
+        let (d, wt, _proj, _item, safe) = worker_commit_fixture(true);
+        std::fs::write(Path::new(&wt).join("hello.txt"), "hello").unwrap();
+        let spaced = format!("{wt} ");
+        std::fs::create_dir_all(&spaced).unwrap();
+        let command = git_cmd(&safe, "add -- hello.txt");
+        for (folder, own) in [(&wt, true), (&spaced, false)] {
+            let mut raw = json!({ "toolCall": git_exec(folder, &command), "options": options() });
+            enrich_worker_git_permission(&d, "w1", GIT_AGENT, &mut raw);
+            let host = &raw["toolCall"]["_meta"]["patchbay"];
+            assert_eq!(host["cwd"], folder.as_str());
+            assert_eq!(host["templateMatch"]["ok"], own, "{folder:?}");
+            let reason = raw["toolCall"]["askReason"].as_str().unwrap();
+            assert!(reason.contains(&format!("cwd: {folder}\n")), "{reason}");
+            let read = allow_team_tool(&d, "w1", GIT_AGENT, &git_exec(folder, "ls"), &options(), &wt);
+            assert_eq!(read.is_some(), own, "ls in {folder:?}");
+        }
+        // A folder with a space at either end never has the allowance, also when it leads to the worktree.
+        let link = d.join("link ");
+        std::os::unix::fs::symlink(&wt, &link).unwrap();
+        assert!(paths_equal(&link, Path::new(&wt)));
+        let link = link.to_str().unwrap();
+        assert!(allow_team_tool(&d, "w1", GIT_AGENT, &git_exec(link, "ls"), &options(), &wt).is_none());
+        // A blank folder still counts as missing.
+        for blank in ["", "   "] {
+            assert_eq!(worker_request_cwd(GIT_AGENT, &git_exec(blank, "ls")), None, "{blank:?}");
+        }
+        let _ = std::fs::remove_dir_all(d);
     }
 }

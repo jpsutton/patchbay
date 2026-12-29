@@ -133,7 +133,7 @@ escalation (in-sandbox never asks), including read-only git — so those prompt 
 `ced26f74`); fixed in `286fc33f`. The worker template uses absolute resolved git, `-F`
 only (never `-m`), and `--` before pathspecs (clean-string charset). Prompt text discloses that an
 approved escalated command runs unsandboxed via a login shell (user profiles run first).
-`allow_worker_commit` may still auto-approve worktree `ls`/`cat` only — it must not promise
+`allow_worker_commit` may still auto-approve worktree `ls`/`cat` only, and only for Codex workers — it must not promise
 unattended commits.
 
 - Codex's four modes are approval + sandbox presets: `read-only` (asks to edit and for network; sandbox `readOnly`), `workspace-write` (sandbox `workspaceWrite`, network off, writable roots: the project plus `$TMPDIR` and `/tmp`), `agent` (the same sandbox with an automatic reviewer) and `agent-full-access` (no sandbox, never asks). Approval policy is `on-request` in the first three: anything outside the sandbox is asked.
