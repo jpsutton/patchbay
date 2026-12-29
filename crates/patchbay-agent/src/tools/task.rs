@@ -34,8 +34,26 @@ fn kind_of(input: &Value) -> Kind {
 /// How an agent run ended, for the main agent: the report, plus where its worktree is.
 async fn conclude(parent: &Arc<Session>, agent: &Arc<SubAgent>, result: Result<String, String>) -> (Status, String) {
     let worktree = agent.worktree.lock().unwrap().take();
-    let note = close_worktree(worktree).await;
+    let note = match worktree {
+        // A task of its own: a stopped tool call drops this future at its first wait.
+        Some(w) => {
+            let child = agent.child.clone();
+            let closed = tokio::spawn(async move {
+                stop_command(&child).await;
+                close_worktree(Some(w)).await
+            });
+            closed.await.ok().flatten()
+        }
+        None => None,
+    };
     report(parent, agent, result, note)
+}
+
+/// End the command a stopped or crashed run left behind, before its worktree is closed.
+async fn stop_command(child: &Session) {
+    if let Err(error) = child.shells.stop_foreground().await {
+        tracing::warn!("a command of a subagent did not stop: {error:#}");
+    }
 }
 
 /// Finish with an agent's worktree, if it has one; returns what to tell the main agent about it.
@@ -112,6 +130,7 @@ fn spawn_background(parent: Arc<Session>, agent: Arc<SubAgent>, call: &Cancellat
         if let Some(agent) = agent.upgrade() {
             *agent.run.lock().unwrap() = None;
             *agent.worktree.lock().unwrap() = None;
+            stop_command(&agent.child).await;
         }
         let note = close_worktree(worktree).await;
         // The session may be gone by now: then nobody is left to read the report.

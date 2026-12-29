@@ -825,13 +825,15 @@ fn expand_plugin_root(command: &str, root: Option<&Path>) -> String {
     }
 }
 
-/// Kills the hook's process group when dropped still armed (timeout, cancelled future, error).
-struct GroupGuard(Option<u32>);
+/// Kills the process group of a hook or shell command when dropped still armed (timeout,
+/// cancelled future, error).
+pub(crate) struct GroupGuard(pub(crate) Option<u32>);
 
 impl Drop for GroupGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
-        if let Some(pid) = self.0.filter(|p| *p > 1) {
+        // SAFETY: plain syscall without arguments.
+        if let Some(pid) = self.0.filter(|p| *p > 1 && *p != unsafe { libc::getpgrp() } as u32) {
             // SAFETY: plain syscall; the group id is the pid of a child we made its own leader.
             unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
         }
