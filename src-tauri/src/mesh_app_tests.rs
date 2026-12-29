@@ -13050,14 +13050,15 @@ async fn changes_made_while_a_batch_is_on_its_way_all_arrive_in_the_next() {
         let t0 = std::time::Instant::now();
         a.state.db.update_conversation(&ids[0], Some("first"), None, None).unwrap();
         until("the first batch is being applied", 5, || title_on(&b, &ids[0]).as_deref() == Some("first")).await;
-        let mut in_time = false;
         // Each far enough from the last that the watcher sees it as a change of its own.
-        for id in &ids[1..] {
+        for id in &ids[1..3] {
             a.state.db.update_conversation(id, Some("held"), None, None).unwrap();
-            in_time = host.applied() == before && t0.elapsed() < Duration::from_secs(1);
             tokio::time::sleep(Duration::from_millis(170)).await;
         }
+        a.state.db.update_conversation(&ids[3], Some("held"), None, None).unwrap();
+        // Before the first batch is looked at: the next one must cost nothing, or the count below could miss it.
         host.cost(0);
+        let in_time = host.applied() == before && t0.elapsed() < Duration::from_secs(1);
         until("the rest arrives", 10, || ids[1..].iter().all(|i| title_on(&b, i).as_deref() == Some("held"))).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         let batches = host.applied() - before;
@@ -13093,13 +13094,16 @@ async fn sync_goes_on_without_the_right_pong(tag: &str, wrong: bool) {
     until("the chat arrives", 5, || title_on(&b, &id).is_some()).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     b.state.mesh.break_pongs_for_test(wrong);
+    // From before the first change is saved: its batch goes out after that, so the wait that follows it ends at least
+    // `SYNC_ACK_WAIT` later, however late this test sees the batch arrive.
+    let t0 = std::time::Instant::now();
     a.state.db.update_conversation(&id, Some("one"), None, None).unwrap();
     until("the first change arrives", 5, || title_on(&b, &id).as_deref() == Some("one")).await;
-    let t0 = std::time::Instant::now();
     a.state.db.update_conversation(&id, Some("two"), None, None).unwrap();
     until("the second change arrives", 10, || title_on(&b, &id).as_deref() == Some("two")).await;
-    println!("PROBE {tag}: second_change_after={:?}", t0.elapsed());
-    assert!(t0.elapsed() > Duration::from_millis(600), "it waited for the answer: {:?}", t0.elapsed());
+    let took = t0.elapsed();
+    println!("PROBE {tag}: second_change_after={took:?}");
+    assert!(took >= Duration::from_secs(1), "it did not wait for the answer: {took:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
