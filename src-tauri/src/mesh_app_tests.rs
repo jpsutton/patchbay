@@ -11725,7 +11725,11 @@ async fn only_a_full_phone_lists_sets_and_applies_roles() {
 /// computer's record of the phone, exactly like a message typed on it. A refused message leaves no label.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_role_applied_from_a_phone_is_judged_by_the_sessions_host_as_the_phones() {
+    // A's node id must be the higher one (pb-20261227-02): B names the session from the prompt, and A writes the role
+    // title right after B's answer. In the same millisecond both get the same clock, the higher id wins, and with B
+    // higher the prompt text stays as the title.
     let (a, b) = (node("alpha-role-far"), node("bravo-role-far"));
+    let (a, b) = if a.state.mesh.node_id() > b.state.mesh.node_id() { (a, b) } else { (b, a) };
     link(&a, &b).await;
     let bn = b.state.mesh.node_id().to_owned();
     let full = online_remote(&a, "full-far").await;
