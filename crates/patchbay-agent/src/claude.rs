@@ -30,6 +30,10 @@ pub fn home() -> Option<PathBuf> {
     if let Some(h) = std::env::var_os("PATCHBAY_CLAUDE_HOME").filter(|h| !h.is_empty()) {
         return Some(PathBuf::from(h));
     }
+    // This crate's unit tests never read the developer's own setup, or run its hooks.
+    if cfg!(test) {
+        return Some(std::env::temp_dir().join("patchbay-agent-no-claude-home").join(".claude"));
+    }
     let base = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     Some(PathBuf::from(base).join(".claude"))
 }
@@ -620,9 +624,14 @@ fn parse_hooks(v: &Value, source: &Source, plugin_root: Option<&Path>, out: &mut
     }
 }
 
-/// Command hooks from the user's and the project's settings and from plugins. None when a
-/// settings file sets `disableAllHooks`.
+/// Command hooks from the user's and the project's settings and from plugins. `disableAllHooks` in the
+/// user's settings leaves none; in any of the project's files it leaves out the project's hooks only.
 pub fn hooks(home: Option<&Path>, cwd: &Path, roots: &[Root], live: &LiveDatabases) -> Vec<Hook> {
+    load_hooks(home, cwd, roots, live).0
+}
+
+/// [`hooks`], and whether a project file left out the project's hooks.
+fn load_hooks(home: Option<&Path>, cwd: &Path, roots: &[Root], live: &LiveDatabases) -> (Vec<Hook>, bool) {
     let mut files: Vec<(Source, PathBuf)> = Vec::new();
     if let Some(h) = home {
         files.push((Source::User, h.join("settings.json")));
@@ -636,12 +645,19 @@ pub fn hooks(home: Option<&Path>, cwd: &Path, roots: &[Root], live: &LiveDatabas
         files.push((Source::Project, d.join("settings.local.json")));
     }
     let mut out = Vec::new();
+    let mut project_off = false;
     for (source, f) in &files {
         let v = read_json(f, live);
         if v["disableAllHooks"] == true {
-            return Vec::new();
+            if *source == Source::User {
+                return (Vec::new(), false);
+            }
+            project_off = true;
         }
         parse_hooks(&v["hooks"], source, None, &mut out);
+    }
+    if project_off {
+        out.retain(|h| h.source != Source::Project);
     }
     for root in roots.iter().filter(|r| matches!(r.source, Source::Plugin(_))) {
         let file = read_json(&root.dir.join("hooks/hooks.json"), live);
@@ -656,8 +672,11 @@ pub fn hooks(home: Option<&Path>, cwd: &Path, roots: &[Root], live: &LiveDatabas
             _ => {}
         }
     }
-    out
+    (out, project_off)
 }
+
+/// Shown once in a session whose project sets `disableAllHooks`.
+pub const PROJECT_HOOKS_OFF: &str = "This project's settings turn hooks off (disableAllHooks). Patchbay skips only the project's own hooks; yours and your plugins' still run.";
 
 // --- everything at once ---
 
@@ -668,6 +687,8 @@ pub struct Setup {
     pub skills: Vec<Skill>,
     pub agents: Vec<AgentDef>,
     pub hooks: Vec<Hook>,
+    /// A project file sets `disableAllHooks`, so `hooks` has none of the project's.
+    pub project_hooks_off: bool,
     /// Servers to start, in ACP's shape.
     pub mcp: Vec<McpEntry>,
 }
@@ -680,6 +701,7 @@ impl Setup {
 
     pub fn load_from(home: Option<&Path>, cfg: &ClaudeConfig, cwd: &Path, live: &LiveDatabases) -> Setup {
         let roots = roots(home, cwd, cfg, live);
+        let (hooks, project_hooks_off) = if cfg.hooks { load_hooks(home, cwd, &roots, live) } else { (Vec::new(), false) };
         Setup {
             commands: if cfg.skills { commands(&roots, live) } else { Vec::new() },
             skills: if cfg.skills {
@@ -688,7 +710,8 @@ impl Setup {
                 Vec::new()
             },
             agents: if cfg.agents { agents(&roots, live) } else { Vec::new() },
-            hooks: if cfg.hooks { hooks(home, cwd, &roots, live) } else { Vec::new() },
+            hooks,
+            project_hooks_off,
             mcp: if cfg.mcp_servers {
                 mcp_servers(home, cwd, &roots, live).into_iter().filter(|e| !cfg.disabled_mcp_servers.contains(&e.name)).collect()
             } else {
@@ -1082,6 +1105,39 @@ mod tests {
         let off = Setup::load_from(Some(&home), &ClaudeConfig { hooks: false, ..Default::default() }, &cwd, &LiveDatabases::default());
         assert!(off.hooks.is_empty());
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// `disableAllHooks` in a project's file, wherever it sits, reaches the project's hooks only; in the
+    /// user's file it reaches every hook.
+    #[tokio::test]
+    async fn disable_all_hooks_reaches_only_as_far_as_its_file() {
+        let (base, home, cwd) = fixture();
+        let own = |command: &str| json!({"PreToolUse": [{"hooks": [{"type": "command", "command": command}]}]});
+        let user = |off: bool| json!({"disableAllHooks": off, "hooks": own("echo user-says-no >&2 && exit 2")}).to_string();
+        put(&home.join("settings.json"), &user(false));
+        // Both project folders, the repository root and the working directory below it, have a hook.
+        let (root, sub) = (base.join("repo/.claude"), cwd.join(".claude"));
+        let files = [root.join("settings.json"), root.join("settings.local.json"), sub.join("settings.json"), sub.join("settings.local.json")];
+        let sources = || {
+            let hooks = Setup::load_from(Some(&home), &ClaudeConfig::default(), &cwd, &LiveDatabases::default()).hooks;
+            let count = |s: &Source| hooks.iter().filter(|h| &h.source == s).count();
+            (count(&Source::User), count(&Source::Project), count(&Source::Plugin("cave".into())))
+        };
+        let plain = json!({"hooks": own("echo project")}).to_string();
+        for f in &files {
+            put(f, &plain);
+        }
+        assert_eq!(sources(), (1, 4, 1));
+        for f in &files {
+            put(f, &json!({"disableAllHooks": true, "hooks": own("echo project")}).to_string());
+            assert_eq!(sources(), (1, 0, 1), "{}", f.display());
+            let hooks = Setup::load_from(Some(&home), &ClaudeConfig::default(), &cwd, &LiveDatabases::default()).hooks;
+            let r = run_hooks(&hooks, "PreToolUse", Some("Bash"), json!({}), &cwd).await;
+            assert!(r.block.is_some_and(|b| b.contains("user-says-no")), "{}", f.display());
+            put(f, &plain);
+        }
+        put(&home.join("settings.json"), &user(true));
+        assert_eq!(sources(), (0, 0, 0));
     }
 
     #[cfg(unix)]
