@@ -162,6 +162,9 @@ struct State {
     /// Send the next sync batch as a message no node can read (tests).
     #[cfg(test)]
     garble_batch: bool,
+    /// The most sync batches an ended session had received and not applied (tests).
+    #[cfg(test)]
+    batches_left: usize,
     /// Holds a session that just read such a message in its loop, before it ends (tests): `(reached, release)`.
     #[cfg(test)]
     unreadable_hold: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
@@ -918,6 +921,18 @@ impl Mesh {
     #[cfg(test)]
     pub(crate) fn session_cancelled_for_test(&self, node: &str) -> Option<bool> {
         self.0.st.lock().unwrap().sessions.get(node).map(|s| s.kill.is_cancelled())
+    }
+
+    /// Which session with `node` this is (tests): another number means it was replaced. `None` when there is none.
+    #[cfg(test)]
+    pub(crate) fn session_id_for_test(&self, node: &str) -> Option<u64> {
+        self.0.st.lock().unwrap().sessions.get(node).map(|s| s.id)
+    }
+
+    /// The most sync batches an ended session had received and not applied (tests).
+    #[cfg(test)]
+    pub(crate) fn batches_left_for_test(&self) -> usize {
+        self.0.st.lock().unwrap().batches_left
     }
 
     /// Record `features` as the last Hello of `node` without a session behind it (tests): stands for a Hello of a
@@ -2890,6 +2905,19 @@ impl Inner {
                     self.clone().apply_ops(ops, upto).await?;
                 }
             }
+        }
+        #[cfg(test)]
+        {
+            let mut left = 0;
+            while let Ok((_, frame)) = link.rx.try_recv() {
+                if let Ok(Some(whole)) = sec.open(&frame)
+                    && let Ok(Msg::SyncOps { .. }) = serde_json::from_slice::<Msg>(&whole)
+                {
+                    left += 1;
+                }
+            }
+            let mut st = self.st.lock().unwrap();
+            st.batches_left = st.batches_left.max(left);
         }
         res
     }

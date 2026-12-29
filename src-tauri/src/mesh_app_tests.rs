@@ -13086,18 +13086,49 @@ async fn leaving_while_a_batch_is_on_its_way_still_reaches_the_peer() {
     until("B learns that A left", 5, || members::get(&b.state.db, &an).unwrap().is_some_and(|m| m.has_left())).await;
 }
 
+/// The sessions A and B have with each other: other numbers mean another link.
+fn link_between(a: &Node, b: &Node) -> (Option<u64>, Option<u64>) {
+    let to = |from: &Node, n: &Node| from.state.mesh.session_id_for_test(n.state.mesh.node_id());
+    (to(a, b), to(b, a))
+}
+
+/// While B is busy with a batch, A makes chats for several more, sends them and closes `link`. The chats are made
+/// in one transaction: one by one they can take longer than the 30 s after which A gives a silent link up and
+/// connects again, and B would then hold batches of two links.
+async fn close_with_batches_waiting(a: &Node, b: &Node, link: (Option<u64>, Option<u64>)) -> Vec<String> {
+    let ids: Vec<String> = (0..1000).map(|_| db::new_id()).collect();
+    a.state.db.with_conn(|c| {
+        let tx = c.transaction().unwrap();
+        for id in &ids {
+            tx.execute("INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?1, 'New chat', 1, 1)", [id]).unwrap();
+        }
+        tx.commit().unwrap();
+    });
+    // The watcher sees the chats, so they go out before the link closes.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(link.0.is_some() && link.1.is_some(), "no link to begin with: {link:?}");
+    assert_eq!(link_between(a, b), link, "test setup too slow: the link was lost before the test closed it");
+    a.state.mesh.stop();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    ids
+}
+
+/// B had received several more batches when it stopped applying those of the ended link.
+fn assert_batches_were_waiting(b: &Node) {
+    let left = b.state.mesh.batches_left_for_test();
+    println!("PROBE waiting: batches_left={left}");
+    assert!(left >= 2, "only {left} batches were waiting behind the one B stopped at");
+}
+
 /// A closed the link while B was busy with a batch, and B is now applying the several it had received by then: the
 /// first of them waits in `host`. Returns the chats those batches hold; the last one is not on B yet.
 async fn mid_drain(tag: &str) -> (Node, Node, HeldHost, Vec<String>) {
     let (a, b, host) = held_pair(tag).await;
+    let link = link_between(&a, &b);
     host.let_through(Some(0));
     let first = a.state.db.create_conversation(None).unwrap().id;
     until("the batch is being applied", 5, || title_on(&b, &first).is_some()).await;
-    let ids: Vec<String> = (0..1000).map(|_| a.state.db.create_conversation(None).unwrap().id).collect();
-    // The watcher sees the chats, so they go out before the link closes.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    a.state.mesh.stop();
-    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let ids = close_with_batches_waiting(&a, &b, link).await;
     host.let_through(Some(1));
     let an = a.state.mesh.node_id().to_owned();
     until("B applies what is left of the ended link", 10, || !b.state.mesh.connected(&an) && title_on(&b, &ids[0]).is_some()).await;
@@ -13113,14 +13144,17 @@ async fn assert_drain_ends(b: &Node, host: &HeldHost, ids: &[String]) {
     println!("PROBE drain: batches_after={}", host.applied() - before);
     assert_eq!(host.applied() - before, 1, "only the batch it was busy with");
     assert!(title_on(b, &ids[999]).is_none(), "the last batch was applied");
+    assert_batches_were_waiting(b);
 }
 
 /// Left alone, B applies everything it had received when the link closed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn batches_received_before_the_link_closed_are_all_applied() {
     let (_a, b, host, ids) = mid_drain("drainall").await;
+    let before = host.applied();
     host.let_through(None);
     until("every chat arrives", 20, || ids.iter().all(|i| title_on(&b, i).is_some())).await;
+    assert!(host.applied() - before >= 3, "it took several batches: {}", host.applied() - before);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -13183,6 +13217,7 @@ async fn assert_nothing_after_the_missing_batch(a: &Node, b: &Node, had: i64, id
     println!("PROBE missing: later_chats={arrived} had={had} has={}", has_from(b, a));
     assert_eq!(arrived, 0, "a batch behind the missing one was applied");
     assert_eq!(has_from(b, a), had, "B counts changes it never applied as received");
+    assert_batches_were_waiting(b);
     a.state.mesh.start();
     until("every chat arrives", 30, || ids.iter().all(|i| title_on(b, i).is_some())).await;
 }
@@ -13191,6 +13226,7 @@ async fn assert_nothing_after_the_missing_batch(a: &Node, b: &Node, had: i64, id
 /// more batches behind it: none of those is applied, so the missing one is asked for again.
 async fn no_batch_after_one_the_session_missed(tag: &str, unreadable: bool) {
     let (a, b, _host) = held_pair(tag).await;
+    let link = link_between(&a, &b);
     let had = has_from(&b, &a);
     let (reached, release) = if unreadable {
         a.state.mesh.garble_next_batch_for_test();
@@ -13200,10 +13236,7 @@ async fn no_batch_after_one_the_session_missed(tag: &str, unreadable: bool) {
     };
     let first = a.state.db.create_conversation(None).unwrap().id;
     tokio::time::timeout(Duration::from_secs(5), reached.notified()).await.expect("B takes the batch");
-    let ids: Vec<String> = (0..1000).map(|_| a.state.db.create_conversation(None).unwrap().id).collect();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    a.state.mesh.stop();
-    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let ids = close_with_batches_waiting(&a, &b, link).await;
     release.notify_one();
     assert_nothing_after_the_missing_batch(&a, &b, had, &ids).await;
     until("the missing batch arrives", 10, || title_on(&b, &first).is_some()).await;
@@ -13223,15 +13256,13 @@ async fn no_batch_is_applied_after_an_unreadable_one_in_the_session() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn no_batch_is_applied_after_an_unreadable_one_in_the_drain() {
     let (a, b, host) = held_pair("junkdrain").await;
+    let link = link_between(&a, &b);
     host.let_through(Some(0));
     let first = a.state.db.create_conversation(None).unwrap().id;
     until("the batch is being applied", 5, || title_on(&b, &first).is_some()).await;
     let had = has_from(&b, &a);
     a.state.mesh.garble_next_batch_for_test();
-    let ids: Vec<String> = (0..1000).map(|_| a.state.db.create_conversation(None).unwrap().id).collect();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    a.state.mesh.stop();
-    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let ids = close_with_batches_waiting(&a, &b, link).await;
     host.let_through(None);
     assert_nothing_after_the_missing_batch(&a, &b, had, &ids).await;
 }
