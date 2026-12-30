@@ -1,0 +1,99 @@
+Package: patchbay
+Architecture: arm64
+Version: 0.35.0
+Priority: optional
+Maintainer: patchbay
+Installed-Size: 87131
+Depends: libayatana-appindicator3-1, libwebkit2gtk-4.1-0, libgtk-3-0
+Filename: pool/main/Patchbay_0.35.0_arm64.deb
+Size: 33326508
+MD5sum: b1fdf2f2770afa89ef05442ed9b7ed38
+SHA1: 85aeff20058804eb2f5f1093bc3c4c3e39fafb0a
+SHA256: 70a47af978c4154aa991fe733e4b7bb4f5c629ff12cbef25ac1985f634bdcbec
+SHA512: 47632a9c8d3098088f15c88cf979854cf74f76285f44e5913c358693c5ee78a98f6743bd64fa9fa0bd5540c11637a2116599f145adadc4ac09b65f226fd0dd44
+Description: Provider-agnostic desktop LLM client
+ (none)
+
+Package: patchbay
+Architecture: arm64
+Version: 0.36.0
+Priority: optional
+Maintainer: patchbay
+Installed-Size: 87196
+Depends: libayatana-appindicator3-1, libwebkit2gtk-4.1-0, libgtk-3-0
+Filename: pool/main/Patchbay_0.36.0_arm64.deb
+Size: 33341160
+MD5sum: 65c7fd82c0efb71d1e0bc6f7ada42321
+SHA1: eeeb7f77abf64f62c6a5b11c597c252593c4eb20
+SHA256: ce2da6837e581fadd76ea660fc796ddb7bf1fd189ad318667666c78e9db48bde
+SHA512: 02dca30cec9e421062041e04fd2dec88cfcd9a1d378fac45aa64e687cfa65c8fef5f9c7e402aee495ade5a5c873d20655370376fcc2f0c0f43ddfa8bdbb6d2e7
+Description: Provider-agnostic desktop LLM client
+ (none)
+
+Package: patchbay
+Architecture: arm64
+Version: 0.37.0
+Priority: optional
+Maintainer: patchbay
+Installed-Size: 88303
+Depends: libayatana-appindicator3-1, libwebkit2gtk-4.1-0, libgtk-3-0
+Filename: pool/main/Patchbay_0.37.0_arm64.deb
+Size: 33782074
+MD5sum: b84650563e4706018352ab296935bc5f
+SHA1: eb3d9d4497c4d3e2f47379c39a4fe2021bd06fd8
+SHA256: 34283bb7cf61df06d815691b9192c636d366ec4ad6319e22e7758749e86352c1
+SHA512: 9bd9a22717d08721b2293b28a902264569e66b02c62bff81f9560f6f63d4deed6e4de28509d50ddd4ba507da520ec9495ec2b8ee7a13318365b9d5a3bd06b7bf
+Description: Provider-agnostic desktop LLM client
+ (none)
+
+Package: patchbayd
+Architecture: arm64
+Version: 0.35.0
+Priority: optional
+Section: utils
+Maintainer: Patchbay <https://github.com/jpsutton/patchbay>
+Depends: libc6 (>= 2.36), libdbus-1-3
+Filename: pool/main/patchbayd_0.35.0_arm64.deb
+Size: 15965736
+MD5sum: 5be2dc63a2cd18cc0f48cceba7f1291a
+SHA1: 0d4acfc3a049872f72a0ed10da1d6fb976d708c6
+SHA256: 4ad77aeba12cbd1dd22a0c7b750c7f19102468b7156d0dfcb670745a9b6fd439
+SHA512: 5a418c657190bf6154e91408debdd8a9a7b4df55eeb64c5433fe40db71440e7a84ff1bed3995fd20a869643428244fe9b251ad5c62a26b5bf77681f7d6bfc0f0
+Homepage: https://github.com/jpsutton/patchbay
+Description: Patchbay, headless: chats, Code sessions and the mesh, with a browser UI
+ patchbayd runs Patchbay without a window, for a server or any computer without a display. Use it from a browser, which gets the full Patchbay UI, or from the phone app and other computers in your mesh.
+
+Package: patchbayd
+Architecture: arm64
+Version: 0.36.0
+Priority: optional
+Section: utils
+Maintainer: Patchbay <https://github.com/jpsutton/patchbay>
+Depends: libc6 (>= 2.36), libdbus-1-3
+Filename: pool/main/patchbayd_0.36.0_arm64.deb
+Size: 15982744
+MD5sum: 5dc94b62f973f9014be4f6620178ca4b
+SHA1: 91d3aa0c4216d407f1517ff88fdf297f3cc4b3cc
+SHA256: 701eba8ef2f0db35d281a248cf31c52f7f1be03f0dacc5b23e22e811b891acc3
+SHA512: fd3b0f854db07d3d10e25b2d8230bd5ba3b7e8a0b2624b61265f0659c7e252ad550f06e0902c3f123ecccde6cbdeb27a3a2944071cf553676dab8f0fd88a0390
+Homepage: https://github.com/jpsutton/patchbay
+Description: Patchbay, headless: chats, Code sessions and the mesh, with a browser UI
+ patchbayd runs Patchbay without a window, for a server or any computer without a display. Use it from a browser, which gets the full Patchbay UI, or from the phone app and other computers in your mesh.
+
+Package: patchbayd
+Architecture: arm64
+Version: 0.37.0
+Priority: optional
+Section: utils
+Maintainer: Patchbay <https://github.com/jpsutton/patchbay>
+Depends: libc6 (>= 2.36), libdbus-1-3
+Filename: pool/main/patchbayd_0.37.0_arm64.deb
+Size: 16299404
+MD5sum: e9b303934a76c29368af349a7483d851
+SHA1: 4170db1fecb419d71c9ecb244feddf3c432aa49b
+SHA256: c10f5ce757dbad24d503253b332ea0bd9d00a994b18492721dfd655a0e62881e
+SHA512: 92e974ce464fede3b0828d58b34a807b3fbfbed1d3885e456681d20a635161c4bf78d5fa6992b9bb1c468360c4084b45df5bbd535cdfd4bd8b2bbdc7d0cc3c91
+Homepage: https://github.com/jpsutton/patchbay
+Description: Patchbay, headless: chats, Code sessions and the mesh, with a browser UI
+ patchbayd runs Patchbay without a window, for a server or any computer without a display. Use it from a browser, which gets the full Patchbay UI, or from the phone app and other computers in your mesh.
+
