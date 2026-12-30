@@ -490,11 +490,14 @@ pub fn is_unattended(db: &Db, session_id: &str) -> bool {
 /// Whether the session has a run that is still open in the database. An error counts as open, like
 /// `is_unattended`: the agent is stopped and the failed write after it is reported.
 fn run_open(db: &Db, session_id: &str) -> bool {
+    read_run_open(db, session_id).unwrap_or(true)
+}
+
+fn read_run_open(db: &Db, session_id: &str) -> rusqlite::Result<bool> {
     db.with_conn(|c| {
         c.query_row(&format!("SELECT 1 FROM scheduled_runs WHERE session_id = ?1 AND {OPEN}"), [session_id], |_| Ok(()))
             .optional()
             .map(|r| r.is_some())
-            .unwrap_or(true)
     })
 }
 
@@ -574,7 +577,7 @@ pub fn on_refused(db: &Db, session_id: &str, what: &str) -> Result<()> {
 
 /// A run that could not get going after its session existed.
 pub fn on_start_failed(db: &Db, runner: &dyn Runner, session_id: &str, why: &str, now_ms: i64) -> Result<()> {
-    if run_open(db, session_id) {
+    if read_run_open(db, session_id)? {
         runner.stop(session_id);
         close_open(db, session_id, "failed", Some(why), None, now_ms)?;
     }
@@ -644,12 +647,32 @@ pub async fn take_over_with<H: TakeOverHost + ?Sized>(
     poll: Wait,
 ) -> Result<Option<String>> {
     let run = find_run(db, run_id)?.ok_or_else(|| anyhow::anyhow!("no such run"))?;
+    take_over_observed_run(db, host, run, now_ms, bound, poll).await
+}
+
+async fn take_over_observed_run<H: TakeOverHost + ?Sized>(
+    db: &Db,
+    host: &H,
+    mut run: Run,
+    now_ms: i64,
+    bound: Wait,
+    poll: Wait,
+) -> Result<Option<String>> {
     if !matches!(run.state.as_str(), "starting" | "running") {
         bail!("that run has already ended");
     }
-    let Some(session_id) = run.session_id.clone() else {
-        return close_taken_over(db, run_id, None, now_ms);
-    };
+    if run.session_id.is_none() {
+        if try_close_taken_over(db, &run.id, None, now_ms)? {
+            return Ok(None);
+        }
+        // A session may have been attached since the read. Retry once through its admission path.
+        run = find_run(db, &run.id)?
+            .filter(|r| matches!(r.state.as_str(), "starting" | "running"))
+            .ok_or_else(|| anyhow::anyhow!("that run has already ended"))?;
+    }
+    let session_id = run
+        .session_id
+        .ok_or_else(|| anyhow::anyhow!("that run has already ended"))?;
     {
         let mut taking = TAKING_OVER.lock().unwrap_or_else(|e| e.into_inner());
         if !taking.insert(session_id.clone()) {
@@ -675,22 +698,44 @@ pub async fn take_over_with<H: TakeOverHost + ?Sized>(
         }
         tokio::time::sleep(poll).await;
     }
-    let closed = close_taken_over(db, run_id, Some(&session_id), now_ms);
+    let closed = close_taken_over(db, &run.id, Some(&session_id), now_ms);
     TAKING_OVER.lock().unwrap_or_else(|e| e.into_inner()).remove(&session_id);
     closed
 }
 
 /// Whether the run was taken over: closed as interrupted with the Take over reason. Such a run's
 /// session is the person's now, so a launch that loses it keeps the session instead of discarding it.
+#[cfg(test)]
 pub fn was_taken_over(db: &Db, run_id: &str) -> bool {
-    find_run(db, run_id).ok().flatten().is_some_and(|r| {
-        r.state == "interrupted" && r.reason.is_some_and(|why| why.contains(TAKEN_OVER))
-    })
+    find_run(db, run_id)
+        .ok()
+        .flatten()
+        .as_ref()
+        .is_some_and(taken_over)
 }
 
-/// The write half of Take over: one conditional UPDATE under the stopping marker's lock, then the
-/// marker is removed. No await is held across the lock.
+fn taken_over(run: &Run) -> bool {
+    run.state == "interrupted"
+        && run
+            .reason
+            .as_deref()
+            .is_some_and(|why| why.contains(TAKEN_OVER))
+}
+
 fn close_taken_over(db: &Db, run_id: &str, session_id: Option<&str>, now_ms: i64) -> Result<Option<String>> {
+    if !try_close_taken_over(db, run_id, session_id, now_ms)? {
+        bail!("that run has already ended");
+    }
+    Ok(session_id.map(str::to_owned))
+}
+
+/// The write half of Take over: one conditional UPDATE under the stopping marker's lock.
+fn try_close_taken_over(
+    db: &Db,
+    run_id: &str,
+    session_id: Option<&str>,
+    now_ms: i64,
+) -> Result<bool> {
     let marker = stopping();
     // A marker means a stop is in flight: that stop owns the agent's end, and Take over never
     // removes a marker it does not own. It refuses, fail closed, until the stop is confirmed.
@@ -706,16 +751,12 @@ fn close_taken_over(db: &Db, run_id: &str, session_id: Option<&str>, now_ms: i64
                      reason = CASE WHEN reason IS NULL THEN '{TAKEN_OVER}'
                                    WHEN instr(reason, '{TAKEN_OVER}') > 0 THEN reason
                                    ELSE reason || '; {TAKEN_OVER}' END
-                 WHERE id = ?1 AND {OPEN}"
+                 WHERE id = ?1 AND {OPEN} AND session_id IS ?3"
             ),
-            params![run_id, now_ms],
+            params![run_id, now_ms, session_id],
         )
     })?;
-    if changed == 0 {
-        bail!("that run has already ended");
-    }
-    drop(marker);
-    Ok(session_id.map(str::to_owned))
+    Ok(changed != 0)
 }
 
 /// The closure an agent connection reads at each request: is this session an open scheduled run?
@@ -805,6 +846,25 @@ fn run_open_for_session(db: &Db, run_id: &str, session_id: &str) -> bool {
         .map(|r| r.is_some())
         .unwrap_or(false)
     })
+}
+
+/// Refuse a scheduled start before it can claim a generation or stop another agent.
+pub(crate) fn check_scheduled_start(db: &Db, run_id: &str, session_id: &str) -> Result<()> {
+    if !find_run(db, run_id)?.is_some_and(|run| open_for_session(&run, session_id)) {
+        bail!("the scheduled run is no longer open");
+    }
+    if db
+        .get_code_session(session_id)?
+        .is_none_or(|s| s.archived_at.is_some())
+    {
+        bail!("the scheduled session is missing or archived");
+    }
+    Ok(())
+}
+
+fn open_for_session(run: &Run, session_id: &str) -> bool {
+    matches!(run.state.as_str(), "starting" | "running")
+        && run.session_id.as_deref() == Some(session_id)
 }
 
 /// Whether the session was made for a scheduled run, whatever state that run is in now. Such a session is never
@@ -1106,8 +1166,16 @@ impl Runner for AppRunner {
             Ok(())
         })();
         if let Err(e) = started {
-            discard(state, &sid);
-            return Err(format!("{e:#}"));
+            let why = format!("{e:#}");
+            // The session is already attached. Close the run before discarding it, unless Take over won.
+            if matches!(
+                close_open(&state.db, &sid, "failed", Some(&why), None, now_ms),
+                Ok(true)
+            ) || matches!(find_run(&state.db, run_id), Ok(Some(run)) if !taken_over(&run) && !open_for_session(&run, &sid))
+            {
+                discard(state, &sid);
+            }
+            return Err(why);
         }
         let text = format!("{}\n\n{}", banner(&crate::roles::one_line(&d.name), &when_label(now_ms)), d.prompt);
         let origin = format!("scheduled:{}:{run_id}", task.id);
@@ -1143,36 +1211,55 @@ fn when_label(now_ms: i64) -> String {
 /// Start a run's agent and send its first prompt, but only while the run is still open: a launch that was delayed
 /// past the run's end (a timeout, a stop) discards the session and sends nothing. Each step re-checks, and the
 /// prompt itself is refused at the shared prompt boundary once its run is closed (`refuse_prompt`).
-pub(crate) async fn launch_run_session(st: &crate::AppState, sid: &str, run_id: &str, text: String, origin: String) {
-    let runner = AppRunner(st.clone());
-    if !run_open_for_session(&st.db, run_id, sid) {
-        // Taken over: the session and its agent are the person's now, not ours to discard.
-        if was_taken_over(&st.db, run_id) {
-            tracing::info!("scheduled run {run_id}: taken over before the launch; keeping session {sid}");
-            return;
+pub(crate) async fn launch_run_session(
+    st: &crate::AppState,
+    sid: &str,
+    run_id: &str,
+    text: String,
+    origin: String,
+) {
+    let read_run = || {
+        find_run(&st.db, run_id).inspect_err(|e| tracing::error!("scheduled run {run_id}: {e:#}"))
+    };
+    let Ok(run) = read_run() else { return };
+    if !run.as_ref().is_some_and(|r| open_for_session(r, sid)) {
+        if !run.as_ref().is_some_and(taken_over) {
+            discard(st, sid);
         }
-        discard(st, sid);
         return;
     }
+    let runner = AppRunner(st.clone());
     let sent = async {
-        crate::code_start_local(st, sid.to_owned()).await?;
-        if !run_open_for_session(&st.db, run_id, sid) {
-            // The run ended while the agent was starting: stop what just started, send nothing.
-            runner.stop(sid);
-            anyhow::bail!("the run ended before it could start");
+        crate::code_start_for_run(st, sid.to_owned(), run_id).await?;
+        let run = match read_run() {
+            Ok(run) => run,
+            Err(_) => return anyhow::Ok(()), // Ownership is unknown. Leave the agent and session alone.
+        };
+        if !run.as_ref().is_some_and(|r| open_for_session(r, sid)) {
+            if !run.as_ref().is_some_and(taken_over) {
+                runner.stop(sid);
+                discard(st, sid);
+            }
+            return anyhow::Ok(());
         }
         crate::code_prompt_local(st, sid.to_owned(), text, Vec::new(), Vec::new(), origin, None, false).await?;
         anyhow::Ok(())
     }
     .await;
     if let Err(e) = sent {
-        // The same when the failure is a Take over (a start that lost the run, or a prompt refused
-        // because the run closed first): the session stays.
-        if was_taken_over(&st.db, run_id) {
+        // A start or prompt error can leave the run open. Serialize its cleanup with Take over.
+        let _admitted = crate::chatgpt_fence::admission(sid).await;
+        let Ok(run) = read_run() else { return };
+        if run.as_ref().is_some_and(taken_over) {
             tracing::info!("scheduled run {run_id}: taken over while starting; keeping session {sid}: {e:#}");
             return;
         }
-        let _ = on_start_failed(&st.db, &runner, sid, &format!("{e:#}"), crate::db::now_ms());
+        if let Err(err) =
+            on_start_failed(&st.db, &runner, sid, &format!("{e:#}"), crate::db::now_ms())
+        {
+            tracing::error!("scheduled run {run_id}: {err:#}");
+            return;
+        }
         discard(st, sid);
     }
 }
@@ -2066,6 +2153,41 @@ mod tests {
             }
             self.turn.get()
         }
+    }
+
+    #[tokio::test]
+    async fn take_over_rechecks_a_session_attached_after_its_read() {
+        let (db, _dir) = db();
+        let now = at("2026-12-02 09:00");
+        make(
+            &db,
+            &draft(Cadence::Daily { hour: 9, minute: 0 }),
+            at("2026-12-02 08:00"),
+        );
+        let mut claimed = claim_due(&db, now, &UTC, &mut TickReport::default()).unwrap();
+        let run_id = claimed.pop().unwrap().run_id;
+        let snapshot = find_run(&db, &run_id).unwrap().unwrap();
+        assert!(snapshot.session_id.is_none());
+        let session = db
+            .create_code_session_for_run(&run_id, "/tmp", None, "claude", "default")
+            .unwrap();
+        let host = Host::new(&db, &run_id).with_turn_ending(|| {});
+
+        let taken = take_over_observed_run(
+            &db,
+            &host,
+            snapshot,
+            now,
+            Wait::from_secs(1),
+            Wait::from_millis(1),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(taken.as_deref(), Some(session.id.as_str()));
+        assert_eq!(host.cancels.get(), 1);
+        assert_eq!(host.state_at_cancel.borrow().as_deref(), Some("starting"));
+        assert!(was_taken_over(&db, &run_id));
     }
 
     #[tokio::test]

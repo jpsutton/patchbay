@@ -12410,6 +12410,231 @@ async fn a_taken_over_launch_keeps_the_session() {
     assert!(crate::scheduler::test_run_reason(&a.state.db, &run.id).unwrap().contains(crate::scheduler::TAKEN_OVER));
 }
 
+async fn launch_with_run_closed_during_start(
+    tag: &str,
+    close: impl FnOnce(AppState, String) + Send + 'static,
+) -> (
+    Node,
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>,
+) {
+    let a = node(tag);
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let sid = a
+        .state
+        .db
+        .create_code_session(&cwd, None, "grok", "default")
+        .unwrap()
+        .id;
+    crate::scheduler::test_open_run(&a.state.db, &sid);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let (state, id) = (a.state.clone(), sid.clone());
+    *a.state.code.before_second_gate.lock().unwrap() = Some(Box::new(move || {
+        // The launch has entered code_start_local, but the new agent isn't registered yet.
+        close(state, id);
+    }));
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        crate::scheduler::launch_run_session(
+            &a.state,
+            &sid,
+            &sid,
+            "the scheduled prompt".into(),
+            format!("scheduled:t:{sid}"),
+        ),
+    )
+    .await
+    .expect("the launch returns after the run closes");
+    let (id, agent) = started.try_recv().expect("the start registered an agent");
+    assert_eq!(id, sid);
+    (a, sid, agent)
+}
+
+// A discard runs on the app runtime and waits for the queue drain before deleting the session.
+async fn commands_during_discard_window(
+    a: &Node,
+    sid: &str,
+    agent: &mut tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>,
+) -> Vec<std::mem::Discriminant<code::acp::AgentCmd>> {
+    let mut commands = Vec::new();
+    let mut saw_discard = false;
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(cmd) = agent.recv().await {
+            commands.push(std::mem::discriminant(&cmd));
+            if let code::acp::AgentCmd::DrainQueuedAgent { reply } = cmd {
+                saw_discard = true;
+                let _ = reply.send(Vec::new());
+            }
+        }
+    })
+    .await;
+    if saw_discard {
+        until("the unexpected discard finishes", 10, || {
+            a.state.db.get_code_session(sid).unwrap().is_none()
+        })
+        .await;
+    }
+    commands
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn take_over_during_start_keeps_the_agent_and_session() {
+    let rt = tokio::runtime::Handle::current();
+    let (a, sid, mut agent) =
+        launch_with_run_closed_during_start("alpha-sched-takeover-start", move |state, id| {
+            let taken = rt
+                .block_on(crate::scheduler::take_over(&state, &id))
+                .unwrap();
+            assert_eq!(taken.as_deref(), Some(id.as_str()));
+        })
+        .await;
+    let commands = commands_during_discard_window(&a, &sid, &mut agent).await;
+    assert!(crate::scheduler::was_taken_over(&a.state.db, &sid));
+    assert!(
+        a.state.db.get_code_session(&sid).unwrap().is_some(),
+        "Take over keeps the session"
+    );
+    assert!(
+        !crate::scheduler::is_unattended(&a.state.db, &sid),
+        "Take over leaves no stop hold"
+    );
+    assert!(
+        a.state.code.is_running(&sid),
+        "Take over keeps the new agent running"
+    );
+    assert!(
+        commands.is_empty()
+            && matches!(
+                agent.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+        "neither stop, drain nor prompt reached the agent"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_a_run_during_start_stops_the_agent_and_discards_the_session() {
+    let (a, sid, mut agent) =
+        launch_with_run_closed_during_start("alpha-sched-close-start", |state, id| {
+            crate::scheduler::test_close_run(&state.db, &id);
+        })
+        .await;
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &sid), "done");
+    let mut drain = None;
+    tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            match agent.recv().await {
+                Some(code::acp::AgentCmd::DrainQueuedAgent { reply }) => {
+                    // Deletion waits a full second for this reply before sending Shutdown.
+                    drain = Some(reply);
+                }
+                Some(code::acp::AgentCmd::Shutdown) => break,
+                _ => panic!("expected the new agent to be stopped without a prompt"),
+            }
+        }
+    })
+    .await
+    .expect("the scheduler stops the agent before deletion can send Shutdown");
+    if let Some(reply) = drain {
+        let _ = reply.send(Vec::new());
+    }
+    until("the closed run's session is discarded", 10, || {
+        a.state.db.get_code_session(&sid).unwrap().is_none()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_run_during_start_keeps_the_agent_and_session() {
+    let (a, sid, mut agent) =
+        launch_with_run_closed_during_start("alpha-sched-read-error", |state, _| {
+            state
+                .db
+                .with_conn(|c| c.execute_batch("ALTER TABLE scheduled_runs RENAME TO hidden_runs"))
+                .unwrap();
+        })
+        .await;
+    let commands = commands_during_discard_window(&a, &sid, &mut agent).await;
+    a.state
+        .db
+        .with_conn(|c| c.execute_batch("ALTER TABLE hidden_runs RENAME TO scheduled_runs"))
+        .unwrap();
+
+    assert_eq!(
+        crate::scheduler::test_run_state(&a.state.db, &sid),
+        "running"
+    );
+    assert!(a.state.db.get_code_session(&sid).unwrap().is_some());
+    assert!(a.state.code.is_running(&sid));
+    assert!(commands.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scheduled_preflight_rechecks_takeover_and_archive() {
+    for archived in [false, true] {
+        let a = node(if archived {
+            "alpha-sched-late-archive"
+        } else {
+            "alpha-sched-late-takeover"
+        });
+        let cwd = a.dir.to_string_lossy().into_owned();
+        let sid = a
+            .state
+            .db
+            .create_code_session(&cwd, None, "claude", "default")
+            .unwrap()
+            .id;
+        crate::scheduler::test_open_run(&a.state.db, &sid);
+        let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+        *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+        let (reached, release) = crate::hold_next_in("scheduled preflight", &a.state.data_dir);
+        let (st, id) = (a.state.clone(), sid.clone());
+        let launch =
+            tokio::spawn(async move { crate::code_start_for_run(&st, id.clone(), &id).await });
+        tokio::time::timeout(Duration::from_secs(5), reached.notified())
+            .await
+            .unwrap();
+        let mut user_agent = if archived {
+            // Leave the run open so the archive check must reject the start on its own.
+            a.state.db.set_code_session_archived(&sid, true).unwrap();
+            None
+        } else {
+            assert_eq!(
+                crate::scheduler::take_over(&a.state, &sid)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(sid.as_str())
+            );
+            crate::code_start_local(&a.state, sid.clone())
+                .await
+                .unwrap();
+            let (_, agent) = started.try_recv().unwrap();
+            Some(agent)
+        };
+        release.notify_one();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), launch)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            started.try_recv().is_err(),
+            "the stale scheduled start did not spawn"
+        );
+        assert_eq!(a.state.code.is_running(&sid), !archived);
+        if let Some(agent) = &mut user_agent {
+            assert!(matches!(
+                agent.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+        }
+    }
+}
+
 /// A peer cannot pass for the scheduler: a `code.prompt` from another computer that carries the run's exact own
 /// origin (with its real ids) is refused while the run is open, noted on the run, and delivers nothing. The
 /// scheduler's own prompt, in this process, still gets in.
