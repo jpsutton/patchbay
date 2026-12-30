@@ -1030,7 +1030,9 @@ mod tests {
             let events: Events = tokio::sync::broadcast::channel(16).0;
             let ui: crate::browser_access::Assets = Arc::new(|_| None);
             let cfg = Config { listen: "127.0.0.1:0".parse().unwrap(), ui: Ui::Assets(ui), token: "sharedtoken".into(), devices };
-            let app = router(st, events.clone(), cfg);
+            let flagged = st.db.create_code_session(&dir.to_string_lossy(), None, "patchbay", "default").unwrap().id;
+            st.db.set_code_session_active_turn(&flagged, Some(crate::db::now_ms())).unwrap();
+            let app = router(st.clone(), events.clone(), cfg);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("ws://{}/ws", listener.local_addr().unwrap());
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1053,6 +1055,25 @@ mod tests {
             assert!(r["ok"].is_array(), "an off-socket-list command runs for a browser: {r}");
             let _ = events.send(r#"{"event":"test://ping","payload":1}"#.into());
             assert_eq!(next(&mut ws).await["event"], "test://ping", "a browser gets app events");
+
+            // Interrupted sessions: the desktop app's window offers them; patchbayd's browser does.
+            ws.send(Ws::text(json!({ "id": 10, "cmd": "resume_candidates", "args": {} }).to_string())).await.unwrap();
+            let offered = next(&mut ws).await;
+            ws.send(Ws::text(json!({ "id": 11, "cmd": "resume_apply", "args": { "checked": [] } }).to_string())).await.unwrap();
+            let applied = next(&mut ws).await;
+            let flag_kept = st.db.code_session_active_turn(&flagged).unwrap().is_some();
+            if st.desktop.get().is_some() {
+                assert_eq!(offered["ok"], json!([]), "{offered}");
+                assert!(applied["err"].as_str().unwrap_or_default().contains("in the Patchbay app"), "{applied}");
+                assert!(flag_kept, "a browser must not clear the window's flag");
+                let chans: crate::api::ChanFactory = Arc::new(|_| None);
+                let own = crate::api::call(&st, crate::api::Caller::Desktop, "resume_candidates", json!({}), &chans).await.unwrap();
+                assert_eq!(own[0]["id"], json!(flagged), "the window is still offered it: {own}");
+            } else {
+                assert_eq!(offered["ok"][0]["id"], json!(flagged), "{offered}");
+                assert_eq!(applied["ok"][0]["action"], json!("skipped"), "{applied}");
+                assert!(!flag_kept);
+            }
         }
     }
 

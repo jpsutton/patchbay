@@ -154,6 +154,16 @@ macro_rules! commands {
             if let Some(why) = refusal(caller, cmd) {
                 return Err(CmdError(why));
             }
+            // Interrupted sessions are offered by the desktop app's own window, so a browser that app
+            // serves is offered none and cannot continue them. patchbayd has no window: its browser
+            // keeps both.
+            if caller == Caller::Web && state.desktop.get().is_some() {
+                match cmd {
+                    "resume_candidates" => return Ok(Value::Array(Vec::new())),
+                    "resume_apply" => return Err(CmdError("Continue interrupted sessions in the Patchbay app".to_owned())),
+                    _ => {}
+                }
+            }
             // A browser reads a session's pictures only from inside its folder (pb-20261203-06).
             let cmd = if caller == Caller::Web && cmd == "code_session_image" { "code_session_image_web" } else { cmd };
             CALLER.scope(caller, async move {
