@@ -142,6 +142,17 @@ async fn write_role_title(state: &AppState, id: &str, title: &str) -> Result<()>
     Ok(())
 }
 
+pub(crate) fn pin_phone_role_title(state: &AppState, id: &str, title: &str) -> Result<()> {
+    if state.db.pin_code_session_title_if_automatic(id, title)? {
+        state.session_status.notify_changed();
+        (state.emit)(
+            "mesh://changed",
+            serde_json::json!({ "tables": ["code_sessions"] }),
+        );
+    }
+    Ok(())
+}
+
 /// The first prompt: the role's text, then (takeover roles only) a block built from Patchbay data alone.
 /// Text only: it writes no link, lineage or creator, and gives the predecessor no authority.
 pub(crate) fn first_prompt(role: &LibraryRole, predecessor: Option<&Predecessor>) -> String {
@@ -166,8 +177,8 @@ pub(crate) fn first_prompt(role: &LibraryRole, predecessor: Option<&Predecessor>
 ///
 /// The role is applied by: title it if it has no name yet, label it, then send the first prompt through the normal
 /// prompt path (which routes to the session's host). `phone`: the phone that asked. Its prompt goes the way a
-/// message typed on it does, under its own name, so the host holds it to that phone's access; the label and the
-/// title are written only once the host has accepted that message.
+/// message typed on it does, under its own name, so the host holds it to that phone's access. The host titles
+/// the session before delivery, and the gateway labels it after delivery succeeds.
 async fn apply_role(state: &AppState, id: &str, role: &LibraryRole, takes_over: Option<&str>, phone: Option<&str>) -> Result<()> {
     let predecessor = match takes_over {
         None => None,
@@ -186,13 +197,14 @@ async fn apply_role(state: &AppState, id: &str, role: &LibraryRole, takes_over: 
     let to_name = state.db.get_code_session(id)?.filter(unnamed);
     if let Some(phone) = phone {
         let call = serde_json::json!({ "method": "code.prompt", "params": { "id": id, "text": role_text(id, role, predecessor.as_ref()) } });
-        crate::gateway::forward_code(state, phone, &call).await?;
+        let title = to_name.map(|s| new_role_title(state, role, &s.cwd));
+        let reply = crate::gateway::forward_code(state, phone, &call, title.as_deref()).await?;
         state.db.set_code_session_role(id, Some(&role.id))?;
-        // By now the host may have named the session from the prompt; only a title a person typed since is kept.
-        if let Some(s) = to_name
-            && state.db.get_code_session(id)?.is_some_and(|now| !now.title_manual)
+        // An older host ignores the optional title and answers with null. Keep the legacy title write in that case.
+        if let Some(title) = title
+            && reply["roleTitleHandled"] != true
         {
-            write_role_title(state, id, &new_role_title(state, role, &s.cwd)).await?;
+            pin_phone_role_title(state, id, &title)?;
         }
         return Ok(());
     }

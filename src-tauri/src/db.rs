@@ -2339,6 +2339,19 @@ impl Db {
         Ok(n > 0)
     }
 
+    /// Pin a role title while preserving an existing manual title.
+    pub(crate) fn pin_code_session_title_if_automatic(
+        &self,
+        id: &str,
+        title: &str,
+    ) -> Result<bool> {
+        let n = self.conn().execute(
+            "UPDATE code_sessions SET title = ?2, title_manual = 1 WHERE id = ?1 AND NOT title_manual",
+            params![id, title],
+        )?;
+        Ok(n > 0)
+    }
+
     /// Whether any Code session, archived ones included, has exactly this title.
     pub fn code_session_title_exists(&self, title: &str) -> Result<bool> {
         Ok(self.conn().query_row("SELECT EXISTS(SELECT 1 FROM code_sessions WHERE title = ?1)", [title], |r| r.get(0))?)
