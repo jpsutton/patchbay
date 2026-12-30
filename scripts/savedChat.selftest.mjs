@@ -7,12 +7,13 @@ import { createServer } from "vite";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const src = resolve(root, "src");
 const old = [{ kind: "user", text: "old question" }, { kind: "agent", text: "old answer" }];
-let stored, attachAnswer, saves, readTranscript;
+let stored, attachAnswer, saves, readTranscript, beforeWrite;
 globalThis.__savedChatTestApi = {
-  getCodeTranscript: async () => readTranscript(),
-  saveCodeTranscript: async (_id, json) => { stored = json; saves++; },
+  getCodeTranscript: async (id) => readTranscript(id),
+  saveCodeTranscript: async (id, json) => { await beforeWrite?.(id, json); stored = json; saves++; },
   codeAttach: async () => attachAnswer,
   codeStart: async () => {},
+  listCodeSessions: async () => globalThis.__savedChatSessions ?? [],
   codeUsage: async () => null,
 };
 const FAKE = "\0saved-chat:ipc";
@@ -53,7 +54,7 @@ const newTexts = ["new question", "new answer"];
 const secondTexts = ["second question", "second answer"];
 const finishPoint = { s: "test-stream", n: 10 };
 
-let reset, view, live;
+let reset, view, live, store, fourthServer;
 const failed = [];
 let cases = 0;
 async function run(name, steps, options = {}) {
@@ -97,9 +98,10 @@ try {
   /** A new window: the store with nothing remembered. */
   const newWindow = async (from) => {
     from.moduleGraph.invalidateAll();
-    const store = (await from.ssrLoadModule("/src/lib/store.ts")).useStore;
-    store.setState((x) => ({ prefs: { ...x.prefs, notifications: false } }));
-    return store;
+    const loaded = await from.ssrLoadModule("/src/lib/store.ts");
+    if (from === server) store = loaded;
+    loaded.useStore.setState((x) => ({ prefs: { ...x.prefs, notifications: false } }));
+    return loaded.useStore;
   };
   let useStore = await newWindow(server);
   const st = () => useStore.getState();
@@ -878,7 +880,188 @@ try {
     await settle();
     assert.equal(view().entries.filter((x) => x.kind === "tool").length, 1);
   }, both(oldTexts, ["list"], newTexts));
+  // Round 4. Saves of a session go one after another, reads included.
+  const later = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  let seed = 11;
+  const random = (n) => (seed = (seed * 48271) % 2147483647) % n;
+  const five = [turn, secondTurn, thirdTurn, said("fourth", "4"), said("fifth", "5")];
+  const fiveTexts = [newTexts, secondTexts, thirdTexts, ["fourth", "4"], ["fifth", "5"]];
+  const quiet = async () => { for (let i = 0; i < 12; i++) await later(4); };
+  await check("4.1 reads that answer in any order leave the newest view", async () => {
+    for (let round = 0; round < 40; round++) {
+      useStore = await (round ? useStore : newWindow(server));
+      reset();
+      stored = JSON.stringify({ entries: old, toolCalls: {} });
+      readTranscript = () => stored;
+      running([ready(true), ...five.flat()]);
+      const opened = open();
+      await settle();
+      readTranscript = async () => { await later(random(5)); return stored; };
+      await opened;
+      if (round % 2) for (const events of five.map((events, i) => events.map((e) => (e.promptId ? { ...e, promptId: `more-${i}`, text: `${e.text} again` } : e)))) {
+        live(...events);
+        if (random(2)) await later(random(3));
+      }
+      await quiet();
+      assert.deepEqual(inStore(), inView(), `round ${round}`);
+      assert(inStore().includes("fifth"));
+    }
+  }, {});
+  await check("4.1 a turn that ended is stored though the first read answers last", async () => {
+    await open();
+    const first = Promise.withResolvers();
+    let reads = 0;
+    readTranscript = () => (reads++ ? stored : first.promise);
+    live(...turn);
+    live(...secondTurn);
+    await settle();
+    first.resolve(stored);
+  }, both(oldTexts, newTexts, secondTexts));
+  await check("4.1 a rewind is not undone by the save before it", async () => {
+    await open();
+    const first = Promise.withResolvers();
+    let reads = 0;
+    readTranscript = () => (reads++ ? stored : first.promise);
+    live(...turn);
+    st().truncateCode("s", 2);
+    await settle();
+    first.resolve(stored);
+  }, both(oldTexts));
+  await check("4.1 saves that wait become one when the later view only goes on", async () => {
+    await open();
+    const first = Promise.withResolvers();
+    let reads = 0;
+    readTranscript = () => (reads++ ? stored : first.promise);
+    for (const events of five) live(...events);
+    first.resolve(stored);
+    await settle();
+    assert.equal(saves, 2);
+  }, both(oldTexts, ...fiveTexts));
+  for (const partial of [false, true]) {
+    await check(`4.1 a read that fails between two others, ${partial ? "partial" : "whole"} view`, async () => {
+      running([ready(true)], { partial });
+      await open();
+      for (const [i, events] of five.entries()) {
+        readTranscript = () => i === 1 || i === 2 ? Promise.reject(new Error("read failed")) : later(1).then(() => stored);
+        live(...events);
+        await later(4);
+      }
+      await quiet();
+    }, both(oldTexts, ...fiveTexts));
+  }
+  await check("4.1 a write that fails does not stop the next", async () => {
+    await open();
+    beforeWrite = () => Promise.reject(new Error("write failed"));
+    live(...turn);
+    await settle();
+    beforeWrite = undefined;
+    live(...secondTurn);
+  }, { saved: [...oldTexts, ...newTexts, ...secondTexts] });
+  const patience = globalThis.setTimeout;
+  // The store's long waits end at once here.
+  const hurry = async (steps) => {
+    globalThis.setTimeout = (f, ms, ...rest) => patience(f, ms > 1000 ? 5 : ms, ...rest);
+    try { await steps(); } finally { globalThis.setTimeout = patience; beforeWrite = undefined; }
+  };
+  await check("4.1 a read that never answers does not stop later saves", () => hurry(async () => {
+    await open();
+    let reads = 0;
+    readTranscript = () => (reads++ ? stored : new Promise(() => {}));
+    live(...turn);
+    live(...secondTurn);
+    await quiet();
+  }), both(oldTexts, newTexts, secondTexts));
+  await check("4.1 a write that hangs and lands late does not replace the newer one", () => hurry(async () => {
+    await open();
+    const hung = Promise.withResolvers();
+    let writes = 0;
+    beforeWrite = () => (writes++ ? undefined : hung.promise);
+    live(...turn);
+    await settle();
+    live(...secondTurn);
+    await quiet();
+    assert.deepEqual(inStore(), [...oldTexts, ...newTexts, ...secondTexts], "the next save went ahead");
+    hung.resolve();
+    await quiet();
+  }), both(oldTexts, newTexts, secondTexts));
+  await check("4.1 another session does not wait", async () => {
+    await open();
+    readTranscript = (id) => (id === "s" ? new Promise(() => {}) : JSON.stringify({ entries: [], toolCalls: {} }));
+    let wrote = [];
+    beforeWrite = (id) => { wrote.push(id); };
+    live(...turn);
+    st().applyCodeEvents("t", [restarting, starting, ready(false), readyStatus, ...secondTurn]);
+    await settle();
+    await settle();
+    beforeWrite = undefined;
+    assert.deepEqual(wrote, ["t"]);
+    useStore = await newWindow(server);
+  }, {});
+  await check("4.1 a session deleted while its save waits is not written", async () => {
+    await open();
+    useStore.setState({ codeSessions: [{ id: "s", title: "s", activity: "chat", archivedAt: null }] });
+    const first = Promise.withResolvers();
+    readTranscript = () => first.promise;
+    live(...turn, ...secondTurn);
+    globalThis.__savedChatSessions = [];
+    await st().refreshCodeSessions();
+    first.resolve(stored);
+    await settle();
+    assert.equal(saves, 0);
+  }, { unchanged: true });
+  await check("4.1 a page that goes away sends what still waits", async () => {
+    useStore = await newWindow(server);
+    await open();
+    readTranscript = () => new Promise(() => {});
+    live(...turn, ...secondTurn);
+    store.flushSaves?.();
+    await settle();
+  }, both(oldTexts, newTexts, secondTexts));
+  await check("4.1 a page that goes away leaves storage alone when the view may lack turns", async () => {
+    useStore = await newWindow(server);
+    running([ready(true)], { partial: true });
+    await open();
+    readTranscript = () => new Promise(() => {});
+    live(...turn);
+    store.flushSaves?.();
+    await settle();
+  }, { unchanged: true });
+  useStore = await newWindow(server);
+  await check("4.1 opening waits for the save of a turn that just ended", async () => {
+    await open();
+    const first = Promise.withResolvers();
+    let reads = 0;
+    const before = stored;
+    readTranscript = () => (reads++ ? stored : first.promise);
+    live(...turn);
+    const opened = open();
+    await settle();
+    first.resolve(before);
+    await opened;
+    live(restarting, starting, ready(false), readyStatus, ...secondTurn);
+  }, both(oldTexts, newTexts, secondTexts));
+
+  await check("4.4 a mark set again later does not hide the same words said since", async () => {
+    // Window 1 rewound "go / OK" and knows it. An older version then saved the turn said again, without
+    // prompt ids and without the mark. This window opens on that, and only then the mark is back.
+    const go = [{ kind: "user", text: "go" }, { kind: "agent", text: "OK" }];
+    useStore = await newWindow(server);
+    fourthServer = await makeServer();
+    const open4 = await newWindow(fourthServer);
+    await open();
+    st().truncateCode("s", 2);
+    await settle();
+    const marks = JSON.parse(stored).rewound;
+    await later(5);
+    stored = JSON.stringify({ entries: [...old, ...go], toolCalls: {} });
+    await open4.getState().attachAgent("s");
+    stored = JSON.stringify({ entries: [...old, ...go], toolCalls: {}, rewound: marks });
+    open4.getState().applyCodeEvents("s", turn);
+    await settle();
+    await reload(stopped);
+  }, both(oldTexts, ["go", "OK"], newTexts), { entries: [...old, { kind: "user", text: "go" }, { kind: "agent", text: "OK" }], toolCalls: {} });
 } finally {
+  await fourthServer?.close();
   await server.close();
 }
 console.log(`savedChat.selftest: ${failed.length ? "FAIL " + failed.join("; ") : `ok (${cases} cases)`}`);

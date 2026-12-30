@@ -27,8 +27,8 @@ assert(/gapped\.has\(id\)\) return;/.test(save), `saveTranscript does not save a
 assert(/slimTranscript\([^)]*, stepPoint\)/.test(save), `saveTranscript stamps the point of the event being applied: ${save}`);
 
 assert(save.includes("writeTranscript(id, json)"), "saves go through the per-session queue");
-const queue = between("function writeTranscript(", "/** The saved transcript:");
-assert(queue.includes("saving.set(id, json)") && queue.includes("run(next)"), `a write in flight holds the newest save and runs it after: ${queue}`);
+const queue = between("function enqueueSave(", "/** Write it,");
+assert(/while \([^)]*\(\)[^{]*\{[\s\S]*await within\(readTranscript\(id\)[\s\S]*await writeTranscript\(id, json\)[\s\S]*queue\.shift\(\)/.test(queue), `a save's read and write end before the next one begins: ${queue}`);
 
 // Each event is applied with its own point.
 const apply = between("applyCodeEvents: (id, events, points) =>", "One store update for the whole batch");
