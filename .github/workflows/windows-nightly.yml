@@ -1,0 +1,64 @@
+name: Windows nightly
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: windows-nightly
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  moved:
+    if: github.repository == 'jpsutton/patchbay' && github.ref == 'refs/heads/staging'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      already-passed: ${{ steps.history.outputs.already-passed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check for a previous successful run
+        id: history
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: python3 scripts/ci/windows_nightly.py moved
+
+  windows:
+    needs: moved
+    # A failed history check or a missing answer must still run the tests.
+    if: >-
+      ${{ !cancelled() && github.repository == 'jpsutton/patchbay' &&
+          github.ref == 'refs/heads/staging' &&
+          (needs.moved.result != 'success' || needs.moved.outputs.already-passed != 'true') }}
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/windows-tests
+
+  report:
+    needs: [moved, windows]
+    if: ${{ always() && github.repository == 'jpsutton/patchbay' && github.ref == 'refs/heads/staging' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update the Windows nightly issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          MOVED_RESULT: ${{ needs.moved.result }}
+          ALREADY_PASSED: ${{ needs.moved.outputs.already-passed }}
+          WINDOWS_RESULT: ${{ needs.windows.result }}
+        run: python3 scripts/ci/windows_nightly.py report

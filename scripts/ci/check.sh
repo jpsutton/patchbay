@@ -29,4 +29,5 @@ check "PKGBUILD" bash -c 'cd packaging/linux/arch && makepkg --printsrcinfo >/de
 check "versions agree" scripts/ci/version.sh
 check "bump_version.py tests" python3 -m unittest scripts/release/test_bump_version.py
 check "adapter_pins.py tests" python3 -m unittest scripts/release/test_adapter_pins.py
+check "windows_nightly.py tests" python3 -m unittest scripts/ci/test_windows_nightly.py
 exit $((failures > 0))
