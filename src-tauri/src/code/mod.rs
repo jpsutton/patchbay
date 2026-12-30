@@ -402,17 +402,28 @@ impl CodeManager {
     }
 
     /// Mark a new agent as this session's newest. The returned check stays true until another starts.
-    fn new_generation(&self, code_session_id: &str) -> LaunchGeneration {
-        let generation = self.next_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.generations
-            .lock()
-            .unwrap()
-            .insert(code_session_id.to_owned(), GenerationState { generation, owner_session_id: None });
-        LaunchGeneration {
+    fn new_generation(
+        &self,
+        code_session_id: &str,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<LaunchGeneration> {
+        let mut states = self.generations.lock().unwrap();
+        check()?;
+        let generation = self
+            .next_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        states.insert(
+            code_session_id.to_owned(),
+            GenerationState {
+                generation,
+                owner_session_id: None,
+            },
+        );
+        Ok(LaunchGeneration {
             session_id: code_session_id.to_owned(),
             generation,
             generations: self.generations.clone(),
-        }
+        })
     }
 
     fn invalidate_generation(&self, code_session_id: &str) {
@@ -472,11 +483,20 @@ impl CodeManager {
         code_session_id: &str,
         message_bridge: Option<crate::agent_messaging::AgentMessagingBridge>,
     ) -> Result<()> {
-        self.start_as(sink, db, data_dir, code_session_id, message_bridge, false)
+        self.start_as(
+            sink,
+            db,
+            data_dir,
+            code_session_id,
+            message_bridge,
+            false,
+            None,
+        )
     }
 
     /// [`Self::start`]; `limited`: the start is a limited phone's, so the agent is judged on the very row the session is
     /// launched from (an agent switched since the check that let the call through can't be launched for it).
+    #[allow(clippy::too_many_arguments)]
     pub fn start_as(
         &self,
         sink: Sink,
@@ -485,13 +505,20 @@ impl CodeManager {
         code_session_id: &str,
         message_bridge: Option<crate::agent_messaging::AgentMessagingBridge>,
         limited: bool,
+        scheduled_run: Option<&str>,
     ) -> Result<()> {
         // Refused before the preflight stops anything: the row is read again below, on the one the launch uses.
         if limited {
             let row = db.get_code_session(code_session_id)?.ok_or_else(|| anyhow!("no such session"))?;
             crate::gateway::limited_may_steer_row(&row)?;
         }
-        let (session, current) = self.preflight_start_with_generation(sink.clone(), &db, data_dir, code_session_id)?;
+        let (session, current) = self.preflight_start_with_generation(
+            sink.clone(),
+            &db,
+            data_dir,
+            code_session_id,
+            scheduled_run,
+        )?;
         if limited {
             crate::gateway::limited_may_steer_row(&session)?;
         }
@@ -676,24 +703,31 @@ impl CodeManager {
         data_dir: &Path,
         code_session_id: &str,
     ) -> Result<crate::db::CodeSession> {
-        self.preflight_start_with_generation(sink, db, data_dir, code_session_id)
+        self.preflight_start_with_generation(sink, db, data_dir, code_session_id, None)
             .map(|(session, _)| session)
     }
 
     fn preflight_start_with_generation(
         &self,
-        _sink: Sink,
+        sink: Sink,
         db: &Db,
         data_dir: &Path,
         code_session_id: &str,
+        scheduled_run: Option<&str>,
     ) -> Result<(crate::db::CodeSession, LaunchGeneration)> {
-        let current = self.new_generation(code_session_id);
+        let current = self.new_generation(code_session_id, || {
+            if let Some(run_id) = scheduled_run {
+                crate::scheduler::check_scheduled_start(db, run_id, code_session_id)?;
+            }
+            Ok(())
+        })?;
         let known_worker = crate::teams::allow::daemon_knows_worker_session(code_session_id)
             || self.process_launched_as_worker(code_session_id);
         let (stopped, worker_pgid) = self.stop_and_wait_with_group(
             code_session_id,
             std::time::Duration::from_millis(acp::AGENT_MANAGER_STOP_MS),
-        );
+            scheduled_run.map(|_| &current),
+        )?;
         if stopped {
             // The old agent is confirmed gone: a scheduled run's stop marker for it must not carry over to the next.
             crate::scheduler::stop_confirmed(code_session_id);
@@ -713,6 +747,14 @@ impl CodeManager {
         self.require_current_generation(&current)?;
         crate::teams::gate_session_start(db, data_dir, self, &session)?;
         db.record_session_launched(&session.id)?;
+        if scheduled_run.is_some() {
+            self.with_current_generation(&current, || {
+                sink(acp::Envelope {
+                    code_session_id: code_session_id.to_owned(),
+                    event: acp::CodeEvent::Restarting {},
+                });
+            })?;
+        }
         Ok((session, current))
     }
 
@@ -997,15 +1039,35 @@ impl CodeManager {
     /// Blocking: stop the agent and wait (up to `timeout`) for its thread to finish.
     pub fn stop_and_wait(&self, code_session_id: &str, timeout: std::time::Duration) -> bool {
         self.invalidate_generation(code_session_id);
-        self.stop_and_wait_with_group(code_session_id, timeout).0
+        self.stop_and_wait_with_group(code_session_id, timeout, None)
+            .is_ok_and(|(stopped, _)| stopped)
     }
 
-    fn stop_and_wait_with_group(&self, code_session_id: &str, timeout: std::time::Duration) -> (bool, Option<u32>) {
-        self.note_cancel(code_session_id, "the session was stopped", "shutdown", None, false);
+    fn stop_and_wait_with_group(
+        &self,
+        code_session_id: &str,
+        timeout: std::time::Duration,
+        scheduled_generation: Option<&LaunchGeneration>,
+    ) -> Result<(bool, Option<u32>)> {
+        // A newer start can win while we wait. Only send Shutdown or remove the agent
+        // while the scheduled start still owns its generation.
+        let lock_launch = || {
+            scheduled_generation
+                .map(|g| self.lock_current_generation(g))
+                .transpose()
+        };
         let process_group = {
+            let _launch = lock_launch()?;
+            self.note_cancel(
+                code_session_id,
+                "the session was stopped",
+                "shutdown",
+                None,
+                false,
+            );
             let mut agents = self.agents.lock().unwrap();
             let Some(agent) = agents.get_mut(code_session_id) else {
-                return (true, None);
+                return Ok((true, None));
             };
             agent.stopping = true;
             request_agent_shutdown(agent);
@@ -1013,22 +1075,36 @@ impl CodeManager {
         };
         let t0 = std::time::Instant::now();
         loop {
-            let finished = self.agents.lock().unwrap().get(code_session_id)
-                .is_none_or(|agent| agent.thread.is_finished());
-            if finished { break; }
-            if t0.elapsed() >= timeout { return (false, (process_group > 1).then_some(process_group)); }
+            let finished = {
+                let _launch = lock_launch()?;
+                self.agents
+                    .lock()
+                    .unwrap()
+                    .get(code_session_id)
+                    .is_none_or(|agent| agent.thread.is_finished())
+            };
+            if finished {
+                break;
+            }
+            if t0.elapsed() >= timeout {
+                return Ok((false, (process_group > 1).then_some(process_group)));
+            }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
+        let launch = lock_launch()?;
         let mut agents = self.agents.lock().unwrap();
-        let Some(agent) = agents.get(code_session_id) else { return (true, None) };
+        let Some(agent) = agents.get(code_session_id) else {
+            return Ok((true, None));
+        };
         if agent.group_stop_failed.load(Ordering::SeqCst) {
             // Keep the failed handle so retries cannot mistake an empty map for a confirmed stop.
-            return (false, (process_group > 1).then_some(process_group));
+            return Ok((false, (process_group > 1).then_some(process_group)));
         }
         let a = agents.remove(code_session_id).expect("agent was checked under the same lock");
         drop(agents);
+        drop(launch);
         let _ = a.thread.join();
-        (true, (process_group > 1).then_some(process_group))
+        Ok((true, (process_group > 1).then_some(process_group)))
     }
 
     pub fn stop_all(&self) {
@@ -1160,11 +1236,11 @@ mod tests {
     #[test]
     fn replaced_agent_goes_quiet() {
         let m = CodeManager::default();
-        let cursor = m.new_generation("s1");
-        let other_session = m.new_generation("s2");
+        let cursor = m.new_generation("s1", || Ok(())).unwrap();
+        let other_session = m.new_generation("s2", || Ok(())).unwrap();
         assert!(m.require_current_generation(&cursor).is_ok());
         // Switching agents starts a new one while the old one may still be starting up.
-        let claude = m.new_generation("s1");
+        let claude = m.new_generation("s1", || Ok(())).unwrap();
         assert!(m.require_current_generation(&cursor).is_err());
         assert!(m.require_current_generation(&claude).is_ok());
         assert!(m.require_current_generation(&other_session).is_ok());
@@ -1174,7 +1250,7 @@ mod tests {
     #[test]
     fn a_stopped_agent_still_reports_its_dropped_queue() {
         let m = CodeManager::default();
-        let agent = m.new_generation("s1");
+        let agent = m.new_generation("s1", || Ok(())).unwrap();
         let dropped = acp::CodeEvent::QueueDropped { entries: Vec::new(), reason: "the agent was stopped".into() };
         let notice = acp::CodeEvent::Notice { message: "late".into() };
         assert!(agent.lets_through(&dropped) && agent.lets_through(&notice));
@@ -1200,13 +1276,31 @@ mod tests {
             group_stop_failed: Arc::new(AtomicBool::new(false)),
         });
 
-        assert!(!manager.stop_and_wait_with_group("slow-agent", std::time::Duration::from_millis(20)).0);
+        assert!(
+            !manager
+                .stop_and_wait_with_group("slow-agent", std::time::Duration::from_millis(20), None)
+                .unwrap()
+                .0
+        );
         assert!(manager.agents.lock().unwrap().contains_key("slow-agent"));
-        assert!(!manager.stop_and_wait_with_group("slow-agent", std::time::Duration::from_millis(20)).0);
-        assert!(manager.agents.lock().unwrap().contains_key("slow-agent"), "retry must still find the old agent");
+        assert!(
+            !manager
+                .stop_and_wait_with_group("slow-agent", std::time::Duration::from_millis(20), None)
+                .unwrap()
+                .0
+        );
+        assert!(
+            manager.agents.lock().unwrap().contains_key("slow-agent"),
+            "retry must still find the old agent"
+        );
 
         release_tx.send(()).unwrap();
-        assert!(manager.stop_and_wait_with_group("slow-agent", std::time::Duration::from_secs(1)).0);
+        assert!(
+            manager
+                .stop_and_wait_with_group("slow-agent", std::time::Duration::from_secs(1), None)
+                .unwrap()
+                .0
+        );
         assert!(!manager.agents.lock().unwrap().contains_key("slow-agent"));
     }
 
@@ -1228,13 +1322,35 @@ mod tests {
             group_stop_failed: Arc::new(AtomicBool::new(true)),
         });
         let sink: Sink = Arc::new(|_| {});
-        let first = manager.preflight_start_with_generation(sink.clone(), &db, &dir, "uncertain-agent").err().unwrap();
-        let expected = "worker could not be stopped (pid 456); restart Patchbay before trying again";
+        let first = manager
+            .preflight_start_with_generation(sink.clone(), &db, &dir, "uncertain-agent", None)
+            .err()
+            .unwrap();
+        let expected =
+            "worker could not be stopped (pid 456); restart Patchbay before trying again";
         assert!(first.to_string().contains(expected), "{first:#}");
-        assert!(manager.agents.lock().unwrap().contains_key("uncertain-agent"));
-        let second = manager.preflight_start_with_generation(sink, &db, &dir, "uncertain-agent").err().unwrap();
-        assert!(second.to_string().contains(expected), "retry must surface the same recovery instruction: {second:#}");
-        assert!(manager.agents.lock().unwrap().contains_key("uncertain-agent"));
+        assert!(
+            manager
+                .agents
+                .lock()
+                .unwrap()
+                .contains_key("uncertain-agent")
+        );
+        let second = manager
+            .preflight_start_with_generation(sink, &db, &dir, "uncertain-agent", None)
+            .err()
+            .unwrap();
+        assert!(
+            second.to_string().contains(expected),
+            "retry must surface the same recovery instruction: {second:#}"
+        );
+        assert!(
+            manager
+                .agents
+                .lock()
+                .unwrap()
+                .contains_key("uncertain-agent")
+        );
     }
 
     #[cfg(unix)]

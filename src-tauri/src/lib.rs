@@ -3102,11 +3102,20 @@ async fn code_auto_title(state: &AppState, id: String) -> CmdResult<String> {
 }
 
 async fn code_start_local(state: &AppState, id: String) -> anyhow::Result<()> {
-    code_start_as(state, id, false).await
+    code_start_as(state, id, false, None).await
+}
+
+async fn code_start_for_run(state: &AppState, id: String, run_id: &str) -> anyhow::Result<()> {
+    code_start_as(state, id, false, Some(run_id.to_owned())).await
 }
 
 /// `limited`: a limited phone's start; the agent is re-judged on the row the session is launched from.
-async fn code_start_as(state: &AppState, id: String, limited: bool) -> anyhow::Result<()> {
+async fn code_start_as(
+    state: &AppState,
+    id: String,
+    limited: bool,
+    scheduled_run: Option<String>,
+) -> anyhow::Result<()> {
     #[cfg(test)]
     hold_point(state, "start").await;
     ensure_local_host(state, &id)?;
@@ -3132,9 +3141,29 @@ async fn code_start_as(state: &AppState, id: String, limited: bool) -> anyhow::R
     // showing that conversation (a stopped session opened read-only, a phone or another computer
     // watching) set it aside first, as the Restart button does, so the replay replaces it instead
     // of adding a second copy below it.
-    sink(code::acp::Envelope { code_session_id: id.clone(), event: code::acp::CodeEvent::Restarting {} });
+    if scheduled_run.is_none() {
+        sink(code::acp::Envelope {
+            code_session_id: id.clone(),
+            event: code::acp::CodeEvent::Restarting {},
+        });
+    }
+    #[cfg(test)]
+    if scheduled_run.is_some() {
+        hold_point(state, "scheduled preflight").await;
+    }
     // `start` may block briefly while a previous agent for this session shuts down.
-    tokio::task::spawn_blocking(move || code.start_as(sink, db, &dir, &id, message_bridge, limited)).await??;
+    tokio::task::spawn_blocking(move || {
+        code.start_as(
+            sink,
+            db,
+            &dir,
+            &id,
+            message_bridge,
+            limited,
+            scheduled_run.as_deref(),
+        )
+    })
+    .await??;
     Ok(())
 }
 
@@ -3492,7 +3521,7 @@ async fn code_prompt_as(
     }
     // An idle session may have no live agent process; start it so the message can run.
     if !state.code.is_running(&id) {
-        code_start_as(state, id.clone(), limited).await?;
+        code_start_as(state, id.clone(), limited, None).await?;
     }
     // Stage 6d: one prompt boundary for team seats (dispatch brief, team_send → send_agent_message,
     // create brief, seat swap handoff, mesh agent message, human prompts). Agent-origin text is
@@ -5766,7 +5795,9 @@ impl mesh::RpcHandler for MeshRpc {
         match method.as_str() {
             "code.start" => {
                 let limited = gateway::origin_is_limited(&state.db, &p)?;
-                code_start_as(state, id()?, limited).await.map(|_| Value::Null)
+                code_start_as(state, id()?, limited, None)
+                    .await
+                    .map(|_| Value::Null)
             }
             "code.is_running" => Ok(json!(state.code.is_running(&id()?))),
             "code.attach" if p["catchUp"] == true => Ok(code_attach_catch_up(state, &id()?, p["history"] == true)),
