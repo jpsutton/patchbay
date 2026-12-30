@@ -1246,6 +1246,77 @@ mod tests {
         assert!(m.require_current_generation(&other_session).is_ok());
     }
 
+    #[tokio::test]
+    async fn scheduled_stop_leaves_the_agent_handle_for_the_new_generation() {
+        let manager = Arc::new(CodeManager::default());
+        let dir = crate::test_support::TestDir::new("pb-code", "scheduled-stop-generation");
+        let db = Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
+        let sid = db
+            .create_code_session(&dir.to_string_lossy(), None, "claude", "default")
+            .unwrap()
+            .id;
+        crate::scheduler::test_open_run(&db, &sid);
+
+        let (mut old, mut commands) = CodeManager::test_agent();
+        let (release, wait) = std::sync::mpsc::channel();
+        old.thread = std::thread::spawn(move || {
+            let _ = wait.recv();
+        });
+        manager.agents.lock().unwrap().insert(sid.clone(), old);
+        let start = {
+            let manager = manager.clone();
+            let sid = sid.clone();
+            let path = dir.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                manager.preflight_start_with_generation(Arc::new(|_| {}), &db, &path, &sid, Some(&sid))
+            })
+        };
+        let shutdown = tokio::time::timeout(Duration::from_secs(5), commands.recv()).await;
+        assert!(matches!(shutdown.unwrap(), Some(AgentCmd::Shutdown)));
+
+        // Claim a local start while the scheduled start is waiting for the old agent to exit.
+        let user = manager.new_generation(&sid, || Ok(())).unwrap();
+        release.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), start)
+            .await
+            .unwrap()
+            .unwrap();
+        let why = result.err().expect("the scheduled start lost its generation");
+        assert_eq!(why.to_string(), "worker start cancelled before launch");
+        assert!(user.is_current());
+        assert!(
+            manager.agents.lock().unwrap().contains_key(&sid),
+            "only the new generation may remove the old agent's handle"
+        );
+        assert!(manager.stop_and_wait(&sid, Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn scheduled_start_emits_restarting_once() {
+        let manager = CodeManager::default();
+        let dir = crate::test_support::TestDir::new("pb-code", "scheduled-restarting");
+        let db = Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
+        let sid = db
+            .create_code_session(&dir.to_string_lossy(), None, "claude", "default")
+            .unwrap()
+            .id;
+        crate::scheduler::test_open_run(&db, &sid);
+        let (started, mut starts) = mpsc::unbounded_channel();
+        *manager.test_started.lock().unwrap() = Some(started);
+        let (events, received) = std::sync::mpsc::channel();
+        let sink: Sink = Arc::new(move |envelope| {
+            if matches!(envelope.event, acp::CodeEvent::Restarting {}) {
+                events.send(envelope.code_session_id).unwrap();
+            }
+        });
+
+        manager
+            .start_as(sink, db, &dir, &sid, None, false, Some(&sid))
+            .unwrap();
+        assert_eq!(starts.try_recv().unwrap().0, sid);
+        assert_eq!(received.try_iter().collect::<Vec<_>>(), vec![sid]);
+    }
+
     /// A stopped agent goes quiet, but the messages that ended with its queue are still reported.
     #[test]
     fn a_stopped_agent_still_reports_its_dropped_queue() {
