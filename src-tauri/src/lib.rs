@@ -5839,6 +5839,7 @@ impl mesh::RpcHandler for MeshRpc {
                 Ok(Value::Null)
             }
             "code.prompt" => {
+                let id = id()?;
                 let atts: Vec<String> = serde_json::from_value(p["attachmentIds"].clone()).unwrap_or_default();
                 let mentions: Vec<String> = serde_json::from_value(p["mentions"].clone()).unwrap_or_default();
                 let text = p["text"].as_str().unwrap_or_default().to_owned();
@@ -5847,9 +5848,35 @@ impl mesh::RpcHandler for MeshRpc {
                 let prompt_id = p["promptId"].as_str().map(str::to_owned);
                 let force = p["force"].as_bool().unwrap_or(false);
                 let limited = gateway::origin_is_limited(&state.db, &p)?;
-                code_prompt_as(state, id()?, text, atts, mentions, origin, prompt_id, force, limited)
-                    .await
-                    .map(|_| Value::Null)
+                let role_title = p["roleTitle"]
+                    .as_str()
+                    .filter(|_| !limited && p["origin"].is_string());
+                let was_unnamed = role_title.is_some()
+                    && state
+                        .db
+                        .get_code_session(&id)?
+                        .is_some_and(|s| code::titles::unnamed(&s));
+                code_prompt_as(
+                    state,
+                    id.clone(),
+                    text,
+                    atts,
+                    mentions,
+                    origin,
+                    prompt_id,
+                    force,
+                    limited,
+                )
+                .await?;
+                if let Some(title) = role_title {
+                    // The prompt can write the first-line title during delivery. Pin the role title here so both
+                    // writes have the same origin. A rename that arrived during delivery still takes precedence.
+                    if was_unnamed {
+                        roles::pin_phone_role_title(state, &id, title)?;
+                    }
+                    return Ok(json!({ "roleTitleHandled": true }));
+                }
+                Ok(Value::Null)
             }
             "code.agent_message" => {
                 send_agent_message(

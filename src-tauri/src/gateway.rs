@@ -553,7 +553,7 @@ pub(crate) async fn call(state: &AppState, from: &str, method: &str, p: &Value) 
             let (attach, caught_up) = attach_any(state, from, &id, p["catchUp"] == true, p["history"] == true).await?;
             json!({ "attach": attach, "hasTranscript": has, "caughtUp": caught_up })
         }
-        "remote.code" => forward_code(state, from, p).await?,
+        "remote.code" => forward_code(state, from, p, None).await?,
         "remote.usage" => json!(db.code_usage(&s("id")?)?.view()),
         "remote.session_plan_usage" => json!(crate::session_plan_usage_local(state, &s("id")?)),
         "remote.update_code_session" => {
@@ -1086,7 +1086,12 @@ fn phone_code_method(method: &str) -> Option<String> {
 }
 
 /// Run a Code command here when this node hosts the session, else pass it to the host.
-pub(crate) async fn forward_code(state: &AppState, from: &str, p: &Value) -> Result<Value> {
+pub(crate) async fn forward_code(
+    state: &AppState,
+    from: &str,
+    p: &Value,
+    role_title: Option<&str>,
+) -> Result<Value> {
     let method = p["method"].as_str().ok_or_else(|| anyhow!("missing method"))?;
     if let Some(why) = phone_code_method(method) {
         bail!("{why}");
@@ -1097,6 +1102,12 @@ pub(crate) async fn forward_code(state: &AppState, from: &str, p: &Value) -> Res
     // The phone shows its own prompts; every other window shows them as the phone's. The scope is
     // the gateway's reading of the phone's record, never what the phone sent (R1).
     stamp(state, from, host.as_deref().unwrap_or(state.mesh.node_id()), &mut params)?;
+    // Only apply_session_role can add this metadata to a phone's prompt.
+    let fields = params.as_object_mut().expect("stamped params");
+    fields.remove("roleTitle");
+    if let Some(title) = role_title {
+        fields.insert("roleTitle".into(), json!(title));
+    }
     match host {
         Some(host) => {
             if method == "code.attach" && !state.mesh.connected(&host) {
