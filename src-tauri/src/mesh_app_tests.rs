@@ -12410,6 +12410,107 @@ async fn a_taken_over_launch_keeps_the_session() {
     assert!(crate::scheduler::test_run_reason(&a.state.db, &run.id).unwrap().contains(crate::scheduler::TAKEN_OVER));
 }
 
+async fn launch_with_run_closed_during_start(
+    tag: &str,
+    close: impl FnOnce(AppState, String) + Send + 'static,
+) -> (
+    Node,
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<code::acp::AgentCmd>,
+) {
+    let a = node(tag);
+    let cwd = a.dir.to_string_lossy().into_owned();
+    let sid = a
+        .state
+        .db
+        .create_code_session(&cwd, None, "grok", "default")
+        .unwrap()
+        .id;
+    crate::scheduler::test_open_run(&a.state.db, &sid);
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    *a.state.code.test_started.lock().unwrap() = Some(started_tx);
+    let (state, id) = (a.state.clone(), sid.clone());
+    *a.state.code.before_second_gate.lock().unwrap() = Some(Box::new(move || {
+        // The launch has entered code_start_local, but the new agent isn't registered yet.
+        close(state, id);
+    }));
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        crate::scheduler::launch_run_session(
+            &a.state,
+            &sid,
+            &sid,
+            "the scheduled prompt".into(),
+            format!("scheduled:t:{sid}"),
+        ),
+    )
+    .await
+    .expect("the launch returns after the run closes");
+    let (id, agent) = started.try_recv().expect("the start registered an agent");
+    assert_eq!(id, sid);
+    (a, sid, agent)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn take_over_during_start_keeps_the_agent_and_session() {
+    let rt = tokio::runtime::Handle::current();
+    let (a, sid, mut agent) =
+        launch_with_run_closed_during_start("alpha-sched-takeover-start", move |state, id| {
+            let taken = rt
+                .block_on(crate::scheduler::take_over(&state, &id))
+                .unwrap();
+            assert_eq!(taken.as_deref(), Some(id.as_str()));
+        })
+        .await;
+    assert!(crate::scheduler::was_taken_over(&a.state.db, &sid));
+    assert!(
+        a.state.db.get_code_session(&sid).unwrap().is_some(),
+        "Take over keeps the session"
+    );
+    assert!(
+        !crate::scheduler::is_unattended(&a.state.db, &sid),
+        "Take over leaves no stop hold"
+    );
+    assert!(
+        a.state.code.is_running(&sid),
+        "Take over keeps the new agent running"
+    );
+    assert!(
+        matches!(
+            agent.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
+        "neither stop nor prompt reached the agent"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_a_run_during_start_stops_the_agent_and_discards_the_session() {
+    let (a, sid, mut agent) =
+        launch_with_run_closed_during_start("alpha-sched-close-start", |state, id| {
+            crate::scheduler::test_close_run(&state.db, &id);
+        })
+        .await;
+    assert_eq!(crate::scheduler::test_run_state(&a.state.db, &sid), "done");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match agent.recv().await {
+                Some(code::acp::AgentCmd::DrainQueuedAgent { reply }) => {
+                    let _ = reply.send(Vec::new());
+                }
+                Some(code::acp::AgentCmd::Shutdown) => break,
+                _ => panic!("expected the new agent to be stopped without a prompt"),
+            }
+        }
+    })
+    .await
+    .expect("the new agent receives Shutdown");
+    until("the closed run's session is discarded", 10, || {
+        a.state.db.get_code_session(&sid).unwrap().is_none()
+    })
+    .await;
+}
+
 /// A peer cannot pass for the scheduler: a `code.prompt` from another computer that carries the run's exact own
 /// origin (with its real ids) is refused while the run is open, noted on the run, and delivers nothing. The
 /// scheduler's own prompt, in this process, still gets in.

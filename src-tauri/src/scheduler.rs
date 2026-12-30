@@ -1106,8 +1106,13 @@ impl Runner for AppRunner {
             Ok(())
         })();
         if let Err(e) = started {
-            discard(state, &sid);
-            return Err(format!("{e:#}"));
+            let why = format!("{e:#}");
+            // The session is already attached. Close the run before discarding it, unless Take over won.
+            let _ = close_open(&state.db, &sid, "failed", Some(&why), None, now_ms);
+            if !was_taken_over(&state.db, run_id) {
+                discard(state, &sid);
+            }
+            return Err(why);
         }
         let text = format!("{}\n\n{}", banner(&crate::roles::one_line(&d.name), &when_label(now_ms)), d.prompt);
         let origin = format!("scheduled:{}:{run_id}", task.id);
@@ -1157,15 +1162,24 @@ pub(crate) async fn launch_run_session(st: &crate::AppState, sid: &str, run_id: 
     let sent = async {
         crate::code_start_local(st, sid.to_owned()).await?;
         if !run_open_for_session(&st.db, run_id, sid) {
-            // The run ended while the agent was starting: stop what just started, send nothing.
-            runner.stop(sid);
-            anyhow::bail!("the run ended before it could start");
+            // A closed run cannot be taken over again. Check who closed it before claiming a stop.
+            if was_taken_over(&st.db, run_id) {
+                tracing::info!(
+                    "scheduled run {run_id}: taken over while starting; keeping session {sid}"
+                );
+            } else {
+                runner.stop(sid);
+                discard(st, sid);
+            }
+            return anyhow::Ok(());
         }
         crate::code_prompt_local(st, sid.to_owned(), text, Vec::new(), Vec::new(), origin, None, false).await?;
         anyhow::Ok(())
     }
     .await;
     if let Err(e) = sent {
+        // A start or prompt error can leave the run open. Serialize its cleanup with Take over.
+        let _admitted = crate::chatgpt_fence::admission(sid).await;
         // The same when the failure is a Take over (a start that lost the run, or a prompt refused
         // because the run closed first): the session stays.
         if was_taken_over(&st.db, run_id) {
