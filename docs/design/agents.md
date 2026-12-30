@@ -126,7 +126,8 @@ message is treated as if holding did not exist.
   15 and 30 minutes, then dropped.
 - **Hitting the limit again.** When a turn ends on a usage limit (the provider's or Patchbay's own stop)
   before any tool call, its messages are held again, 3 times at most, unless the session continues by
-  itself. The sender's `turn_failure_notice` gives the reset in `rewakeAt`.
+  itself. Each sender gets one `turn_failure_notice` for the turn: it names the messages held (the reset is
+  in `rewakeAt`), those nothing followed in the turn, and those that were read.
 - **Dropping.** Archiving, deleting or moving the session, expiry and a failed release drop the messages,
   and each sender gets one notice naming its message ids. An archive from another computer sends
   `archiving: true` with `code.stop`; what it misses, the next tick finds. A plain stop keeps the messages.

@@ -71,6 +71,9 @@ pub struct TurnMessage {
     pub origin: String,
     /// Kept only to hold the message again after a usage limit (memory, never logged).
     pub text: String,
+    /// The agent called a tool or wrote something after the message joined its turn. It says nothing
+    /// about whether that was work on this message.
+    pub acted: bool,
 }
 
 /// What a failed turn reported: a structured code and, when the agent gave one, the reset time.
@@ -127,7 +130,7 @@ impl TurnTracker {
         match event {
             CodeEvent::UserPrompt { prompt_id, text, origin, delivery: Delivery::Sent, .. } => {
                 let messages = if is_agent_message_origin(origin) {
-                    vec![TurnMessage { id: prompt_id.clone(), origin: origin.clone(), text: text.clone() }]
+                    vec![TurnMessage { id: prompt_id.clone(), origin: origin.clone(), text: text.clone(), acted: false }]
                 } else {
                     Vec::new()
                 };
@@ -140,7 +143,7 @@ impl TurnTracker {
                 if is_agent_message_origin(origin) =>
             {
                 if let Some(t) = open.get_mut(session) {
-                    t.messages.push(TurnMessage { id: prompt_id.clone(), origin: origin.clone(), text: text.clone() });
+                    t.messages.push(TurnMessage { id: prompt_id.clone(), origin: origin.clone(), text: text.clone(), acted: false });
                     out.steered = Some(Steered {
                         turn_id: t.turn_id.clone(),
                         message_id: prompt_id.clone(),
@@ -155,9 +158,15 @@ impl TurnTracker {
                     t.messages.retain(|m| m.id != *prompt_id);
                 }
             }
-            CodeEvent::Update { update } if update["sessionUpdate"] == "tool_call" => {
-                if let Some(t) = open.get_mut(session) {
-                    t.tool_calls += 1;
+            CodeEvent::Update { update } => {
+                let tool_call = update["sessionUpdate"] == "tool_call";
+                if (tool_call || writes(update))
+                    && let Some(t) = open.get_mut(session)
+                {
+                    t.tool_calls += u32::from(tool_call);
+                    for m in &mut t.messages {
+                        m.acted = true;
+                    }
                 }
             }
             CodeEvent::Error { .. } => {
@@ -170,10 +179,10 @@ impl TurnTracker {
                 match open.get_mut(session) {
                     Some(t) => t.failure = Some(failure),
                     // A failure for a turn whose start was never seen (the app restarted into it):
-                    // it still ended, and its message still has a sender waiting.
+                    // it still ended, and its message still has a sender waiting. What it did is not known.
                     None => {
                         let messages = if is_agent_message_origin(origin) {
-                            vec![TurnMessage { id: prompt_id.clone(), origin: origin.clone(), text: String::new() }]
+                            vec![TurnMessage { id: prompt_id.clone(), origin: origin.clone(), text: String::new(), acted: true }]
                         } else {
                             Vec::new()
                         };
@@ -211,6 +220,11 @@ impl TurnTracker {
         }
         out
     }
+}
+
+/// Whether an update is something the agent wrote: blank text is not.
+fn writes(update: &serde_json::Value) -> bool {
+    update["sessionUpdate"] == "agent_message_chunk" && update["content"]["text"].as_str().is_none_or(|t| !t.trim().is_empty())
 }
 
 fn ended(session: &str, t: OpenTurn, outcome: &'static str, failure: Option<Failure>) -> TurnEnded {
@@ -396,29 +410,102 @@ pub fn may_rewake(failure: &Failure, tool_calls: u32) -> bool {
     is_limit_kind(&failure.kind) && tool_calls == 0
 }
 
-/// The notice a sender gets. Built from structured fields ONLY: error kind, reset time and the
-/// recipient's id and title. Never error text, an account, an org or a plan (privacy matrix).
-/// `rewake_at`: the message is held again until then.
-pub fn notice_json(message_id: &str, target_id: &str, title: &str, failure: &Failure, rewake_at: Option<u64>) -> serde_json::Value {
-    let tail = match (rewake_at, failure.resets_at) {
-        (Some(_), _) => "Patchbay holds it and will deliver it again after the reset. Do not resend it.",
-        (None, Some(_)) if is_limit_kind(&failure.kind) => "Patchbay will not retry it. A new message you send now is held until the reset; decide whether to do that, log it or reroute.",
-        (None, Some(_)) => "Patchbay will not retry it; decide whether to wait until the reset, log it or reroute.",
-        (None, None) => "No reset time was given and Patchbay will not retry it; decide whether to wait, log it or reroute.",
+/// The messages of one sender in a failed turn, by what the sender is told about them.
+#[derive(Default)]
+pub struct NoticeGroups {
+    /// Patchbay delivers these again itself, after `rewake_at`.
+    pub held: Vec<String>,
+    pub rewake_at: Option<u64>,
+    /// Nothing happened in the turn after they joined it.
+    pub not_started: Vec<String>,
+    /// Something did (`TurnMessage::acted`).
+    pub read: Vec<String>,
+}
+
+/// The one notice a sender gets for a failed turn. Built from structured fields ONLY: error kind, reset
+/// time, message ids and the recipient's id and title. Never error text, an account, an org, a plan or
+/// a message's text (privacy matrix). `reset` is the reset as [`reset_text`] writes it. `messageId`, for
+/// versions from before `messageIds`, is the first id; held ones come first, so `rewakeAt` is about it.
+pub fn notice_json(groups: &NoticeGroups, target_id: &str, title: &str, failure: &Failure, reset: Option<&str>) -> serde_json::Value {
+    let NoticeGroups { held, rewake_at, not_started, read } = groups;
+    let ids: Vec<&String> = held.iter().chain(not_started).chain(read).collect();
+    let limit = is_limit_kind(&failure.kind);
+    let it = |n: usize| if n == 1 { "it" } else { "them" };
+    let mut message = match ids.len() {
+        1 => format!("Your message to session '{title}' ({target_id}) was delivered but its turn failed"),
+        n => format!("Your {n} messages to session '{title}' ({target_id}) were delivered but their turn failed"),
     };
+    message += &format!(" ({}) and did not complete.", failure.kind);
+    if let Some(reset) = reset {
+        message += &format!(" {} {reset}.", if limit { "The limit resets at" } else { "The reset time given is" });
+    }
+    if !held.is_empty() {
+        message += &format!(" Patchbay holds and will deliver again after the reset: {}. Do not resend {}.", held.join(", "), it(held.len()));
+    }
+    if !not_started.is_empty() {
+        message += &format!(" Not started: {}.", not_started.join(", "));
+    }
+    if !read.is_empty() {
+        let its = if read.len() == 1 { "its" } else { "their" };
+        message += &format!(" Read, and work may have started: {}; ask for {its} state before you send {} again.", read.join(", "), it(read.len()));
+    }
+    let lost = not_started.len() + read.len();
+    if lost > 0 {
+        let what = if held.is_empty() { it(lost) } else { "what it does not hold" };
+        message += &match (failure.resets_at.or(*rewake_at), limit) {
+            (Some(_), true) => format!(" Patchbay will not retry {what}. A new message you send now is held until the reset; decide whether to do that, log it or reroute."),
+            (Some(_), false) => format!(" Patchbay will not retry {what}; decide whether to wait until the reset, log it or reroute."),
+            (None, _) => format!(" No reset time was given and Patchbay will not retry {what}; decide whether to wait, log it or reroute."),
+        };
+    }
     serde_json::json!({
         "type": NOTICE_TAG,
-        "messageId": message_id,
+        "messageId": ids.first(),
+        "messageIds": ids,
         "targetSessionId": target_id,
         "targetTitle": title,
         "errorKind": failure.kind,
         "resetsAt": failure.resets_at,
         "rewakeAt": rewake_at,
-        "message": format!(
-            "Your message {message_id} to session '{title}' ({target_id}) was delivered but its turn failed ({}) and did not complete. {tail}",
-            failure.kind
-        ),
+        "message": message,
     })
+}
+
+/// A reset (Unix seconds) as a person reads it: `2:37 PM EST (in 42m)`, on this computer's clock.
+pub fn reset_text(at: u64, now: u64) -> Option<String> {
+    let (at, now) = (i64::try_from(at).ok()?, i64::try_from(now).ok()?);
+    let (offset_secs, zone) = local_zone(at)?;
+    reset_clock(at, now, offset_secs, &zone)
+}
+
+/// `zone` is the zone's short name; where there is none (`-03`, or empty) the offset stands for it.
+fn reset_clock(at: i64, now: i64, offset_secs: i32, zone: &str) -> Option<String> {
+    let offset = chrono::FixedOffset::east_opt(offset_secs)?;
+    let clock = chrono::DateTime::from_timestamp(at, 0)?.with_timezone(&offset).format("%-I:%M %p");
+    let zone = if zone.starts_with(|c: char| c.is_ascii_alphabetic()) { zone.to_owned() } else { format!("UTC{offset}") };
+    let left = if at > now { format!("in {}", crate::code::plan_limits::fmt_wait(at - now)) } else { "already passed".into() };
+    Some(format!("{clock} {zone} ({left})"))
+}
+
+/// This computer's offset from UTC at `at`, and its zone's short name, which `chrono` does not know.
+#[cfg(unix)]
+fn local_zone(at: i64) -> Option<(i32, String)> {
+    // SAFETY: `tm` is plain data, both pointers are valid for the call, and `tm_zone` points at a
+    // NUL-terminated name that libc keeps.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&at, &mut tm).is_null() || tm.tm_zone.is_null() {
+            return None;
+        }
+        let zone = std::ffi::CStr::from_ptr(tm.tm_zone).to_string_lossy().into_owned();
+        Some((i32::try_from(tm.tm_gmtoff).ok()?, zone))
+    }
+}
+
+#[cfg(not(unix))]
+fn local_zone(at: i64) -> Option<(i32, String)> {
+    let local = chrono::DateTime::from_timestamp(at, 0)?.with_timezone(&chrono::Local);
+    Some((local.offset().local_minus_utc(), String::new()))
 }
 
 /// The one line a sender gets when a failing session's notices to it pass the cap. It carries the
@@ -486,6 +573,129 @@ mod tests {
 
     fn ends(t: &TurnTracker, events: Vec<CodeEvent>) -> Vec<TurnEnded> {
         events.iter().filter_map(|e| t.observe("tgt", e).ended).collect()
+    }
+
+    fn ids(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    fn not_started(list: &[&str]) -> NoticeGroups {
+        NoticeGroups { not_started: ids(list), ..Default::default() }
+    }
+
+    fn update(kind: &str, text: &str) -> CodeEvent {
+        CodeEvent::Update { update: json!({ "sessionUpdate": kind, "content": { "type": "text", "text": text } }) }
+    }
+
+    fn acted(e: &TurnEnded) -> Vec<(&str, bool)> {
+        e.messages.iter().map(|m| (m.id.as_str(), m.acted)).collect()
+    }
+
+    /// A tool call or text marks the messages already in the turn, never one that joins later. Thoughts,
+    /// blank text and a tool call's progress mark nothing.
+    #[test]
+    fn what_happens_after_a_message_joined_marks_that_message_only() {
+        for what in [update("tool_call", ""), update("agent_message_chunk", "On it")] {
+            let t = TurnTracker::default();
+            t.observe("tgt", &prompt("m1", ORIGIN, Delivery::Sent));
+            t.observe("tgt", &what);
+            t.observe("tgt", &prompt("m2", ORIGIN, Delivery::Steered));
+            for quiet in [update("agent_thought_chunk", "hm"), update("agent_message_chunk", " \n"), update("tool_call_update", ""), update("plan", "")] {
+                t.observe("tgt", &quiet);
+            }
+            t.observe("tgt", &failed("m1", "auth_required", None));
+            assert_eq!(acted(&t.observe("tgt", &done("error")).ended.unwrap()), [("m1", true), ("m2", false)], "{what:?}");
+        }
+    }
+
+    /// The message that started the turn and failed at once was not started. A crash tells the two apart
+    /// as well, and so does a message that went back to the queue and joined again.
+    #[test]
+    fn a_turn_that_did_nothing_started_nothing() {
+        let t = TurnTracker::default();
+        let e = ends(&t, vec![prompt("m1", ORIGIN, Delivery::Sent), failed("m1", "auth_required", None), done("error")]);
+        assert_eq!(acted(&e[0]), [("m1", false)]);
+        let e = ends(&t, vec![
+            prompt("m2", ORIGIN, Delivery::Sent),
+            prompt("m3", ORIGIN, Delivery::Steered),
+            update("tool_call", ""),
+            prompt("m3", ORIGIN, Delivery::Queued),
+            prompt("m3", ORIGIN, Delivery::Steered),
+            CodeEvent::Error { message: "panicked".into() },
+            CodeEvent::Status { state: "exited".into(), message: None },
+        ]);
+        assert_eq!(acted(&e[0]), [("m2", true), ("m3", false)]);
+    }
+
+    /// Nobody saw what a turn did that was already running when the app started: no claim that it did nothing.
+    #[test]
+    fn a_turn_whose_start_was_not_seen_is_not_called_unstarted() {
+        let e = ends(&TurnTracker::default(), vec![failed("m1", "auth_required", None), done("error")]);
+        assert_eq!(acted(&e[0]), [("m1", true)]);
+    }
+
+    /// The whole text for each case. A group without messages is left out, and only what Patchbay does not
+    /// hold is offered for sending again.
+    #[test]
+    fn the_notice_says_what_became_of_each_message() {
+        let text = |g: &NoticeGroups, kind: &str, resets_at: Option<u64>| {
+            let n = notice_json(g, "t1", "Seat", &Failure { kind: kind.into(), resets_at }, resets_at.map(|_| "2:37 PM EST (in 42m)"));
+            n["message"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(
+            text(&not_started(&["m1"]), "adapter_crash", None),
+            "Your message to session 'Seat' (t1) was delivered but its turn failed (adapter_crash) and did not complete. Not started: m1. No reset time was given and Patchbay will not retry it; decide whether to wait, log it or reroute."
+        );
+        assert_eq!(
+            text(&NoticeGroups { read: ids(&["m1"]), ..Default::default() }, "auth_required", Some(5)),
+            "Your message to session 'Seat' (t1) was delivered but its turn failed (auth_required) and did not complete. The reset time given is 2:37 PM EST (in 42m). Read, and work may have started: m1; ask for its state before you send it again. Patchbay will not retry it; decide whether to wait until the reset, log it or reroute."
+        );
+        let both = NoticeGroups { not_started: ids(&["m3"]), read: ids(&["m1", "m2"]), ..Default::default() };
+        assert_eq!(
+            text(&both, "usage_limit_exceeded", Some(5)),
+            "Your 3 messages to session 'Seat' (t1) were delivered but their turn failed (usage_limit_exceeded) and did not complete. The limit resets at 2:37 PM EST (in 42m). Not started: m3. Read, and work may have started: m1, m2; ask for their state before you send them again. Patchbay will not retry them. A new message you send now is held until the reset; decide whether to do that, log it or reroute."
+        );
+        let held = NoticeGroups { held: ids(&["m1", "m2"]), rewake_at: Some(5), ..Default::default() };
+        assert_eq!(
+            text(&held, "usage_limit_exceeded", Some(5)),
+            "Your 2 messages to session 'Seat' (t1) were delivered but their turn failed (usage_limit_exceeded) and did not complete. The limit resets at 2:37 PM EST (in 42m). Patchbay holds and will deliver again after the reset: m1, m2. Do not resend them."
+        );
+        let mixed = NoticeGroups { held: ids(&["m2"]), rewake_at: Some(5), not_started: ids(&["m1"]), ..Default::default() };
+        assert_eq!(
+            text(&mixed, "usage_limit_exceeded", Some(5)),
+            "Your 2 messages to session 'Seat' (t1) were delivered but their turn failed (usage_limit_exceeded) and did not complete. The limit resets at 2:37 PM EST (in 42m). Patchbay holds and will deliver again after the reset: m2. Do not resend it. Not started: m1. Patchbay will not retry what it does not hold. A new message you send now is held until the reset; decide whether to do that, log it or reroute."
+        );
+        let n = notice_json(&mixed, "t1", "Seat", &Failure { kind: "usage_limit_exceeded".into(), resets_at: Some(5) }, None);
+        assert_eq!((&n["messageId"], &n["messageIds"], &n["rewakeAt"]), (&json!("m2"), &json!(["m2", "m1"]), &json!(5)), "the first id is the one rewakeAt is about");
+    }
+
+    #[test]
+    fn the_reset_is_a_local_clock_time_with_its_zone_and_the_time_left() {
+        let at = 1_794_441_600 + (14 + 5) * 3600 + 37 * 60; // 2:37 PM at UTC-5
+        let tz = -5 * 3600;
+        let text = |now: i64, offset: i32, zone: &str| reset_clock(at, now, offset, zone).unwrap();
+        assert_eq!(text(at - 42 * 60, tz, "EST"), "2:37 PM EST (in 42m)");
+        assert_eq!(text(at - 3 * 86_400 - 7200, tz, "EST"), "2:37 PM EST (in 3d 2h)");
+        assert_eq!(text(at - 60, 19_800, "IST"), "1:07 AM IST (in 1m)");
+        assert_eq!(text(at - 60, -10_800, "-03"), "4:37 PM UTC-03:00 (in 1m)", "a zone without a name");
+        assert_eq!(text(at, tz, "EST"), "2:37 PM EST (already passed)");
+        // The machine's own zone, whatever it is: the clock agrees with chrono's.
+        let local = chrono::DateTime::from_timestamp(at, 0).unwrap().with_timezone(&chrono::Local);
+        let own = reset_text(at as u64, at as u64 - 60).unwrap();
+        assert!(own.starts_with(&local.format("%-I:%M %p ").to_string()) && own.ends_with(" (in 1m)"), "{own}");
+        assert_eq!(reset_text(u64::MAX, 0), None);
+    }
+
+    /// Both shapes are notices, raw and as the agent receives them: one per message, as before, and grouped.
+    #[test]
+    fn old_and_grouped_notices_are_both_recognised() {
+        let old = json!({ "type": NOTICE_TAG, "messageId": "m1", "message": "Your message m1 to session 'Seat' (t1) was delivered but its turn failed (crash) and did not complete." });
+        let grouped = notice_json(&not_started(&["m1", "m2"]), "t1", "Seat", &Failure { kind: "crash".into(), resets_at: None }, None);
+        for n in [old, grouped] {
+            let text = format!("{NOTICE_TAG} {n}");
+            assert!(is_notice_text(&text), "{text}");
+            assert!(is_notice_text(&crate::agent_messaging::peer_prompt_text("Seat", "t1", "Mac", "node-a", &text)), "{text}");
+        }
     }
 
     /// Only kinds known here and the codes JSON-RPC reserves, as Patchbay writes them, reach the log.
@@ -737,13 +947,14 @@ mod tests {
     #[test]
     fn the_notice_carries_only_the_allowed_fields() {
         let f = Failure { kind: "usage_limit_exceeded".into(), resets_at: Some(1_794_449_520) };
-        let n = notice_json("m1", "tgt-id", "Build seat", &f, Some(1_794_449_600));
+        let held = NoticeGroups { held: vec!["m1".into()], rewake_at: Some(1_794_449_600), ..Default::default() };
+        let n = notice_json(&held, "tgt-id", "Build seat", &f, None);
         let mut keys: Vec<_> = n.as_object().unwrap().keys().cloned().collect();
         keys.sort();
-        assert_eq!(keys, ["errorKind", "message", "messageId", "resetsAt", "rewakeAt", "targetSessionId", "targetTitle", "type"]);
+        assert_eq!(keys, ["errorKind", "message", "messageId", "messageIds", "resetsAt", "rewakeAt", "targetSessionId", "targetTitle", "type"]);
         assert_eq!((n["errorKind"].as_str(), n["resetsAt"].as_u64(), n["targetTitle"].as_str()), (Some("usage_limit_exceeded"), Some(1_794_449_520), Some("Build seat")));
         // No reset time: the notice says so and offers no re-wake.
-        let n = notice_json("m1", "tgt-id", "Build seat", &Failure { kind: "adapter_crash".into(), resets_at: None }, None);
+        let n = notice_json(&not_started(&["m1"]), "tgt-id", "Build seat", &Failure { kind: "adapter_crash".into(), resets_at: None }, None);
         assert!(n["resetsAt"].is_null() && n["rewakeAt"].is_null());
         assert!(n["message"].as_str().unwrap().contains("will not retry"));
     }

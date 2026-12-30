@@ -9283,7 +9283,13 @@ for line in sys.stdin:
         let (kind, at) = failure_kind(&e(payload.clone()));
         assert_eq!(kind, "usage_limit_exceeded");
         // What the sender is told: the usage-limit kind and the reset, not "rpc_-32603" and "no reset time".
-        let notice = crate::turn_failure::notice_json("m", "t", "Seat", &crate::turn_failure::Failure { kind: kind.clone(), resets_at: at }, None);
+        let notice = crate::turn_failure::notice_json(
+            &crate::turn_failure::NoticeGroups { not_started: vec!["m".into()], ..Default::default() },
+            "t",
+            "Seat",
+            &crate::turn_failure::Failure { kind: kind.clone(), resets_at: at },
+            None,
+        );
         assert_eq!((notice["errorKind"].as_str(), notice["resetsAt"].as_u64()), (Some("usage_limit_exceeded"), at));
         assert!(!notice["message"].as_str().unwrap().contains("No reset time was given"), "{notice}");
         assert!(crate::turn_failure::may_rewake(&crate::turn_failure::Failure { kind: kind.clone(), resets_at: at }, 0), "the existing re-wake applies to a usage limit");

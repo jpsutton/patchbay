@@ -6824,7 +6824,7 @@ async fn drop_notices_are_capped_per_pair_and_share_the_turn_failure_budget() {
         session_id: failing.id.clone(),
         turn_id: "t1".into(),
         outcome: "error",
-        messages: vec![turn_failure::TurnMessage { id: "late".into(), origin: origin.clone(), text: "do it".into() }],
+        messages: vec![turn_failure::TurnMessage { id: "late".into(), origin: origin.clone(), text: "do it".into(), acted: false }],
         tool_calls: 0,
         failure: Some(turn_failure::Failure { kind: "crash".into(), resets_at: None }),
     };
@@ -6843,7 +6843,7 @@ async fn turn_failure_notices_to_one_sender_are_capped_then_one_suppression_line
         session_id: failing.id.clone(),
         turn_id: format!("t{i}"),
         outcome: "error",
-        messages: vec![turn_failure::TurnMessage { id: format!("m{i}"), origin: format!("agent:{nid}:{}", sender.id), text: "do it".into() }],
+        messages: vec![turn_failure::TurnMessage { id: format!("m{i}"), origin: format!("agent:{nid}:{}", sender.id), text: "do it".into(), acted: false }],
         tool_calls: 0,
         failure: Some(turn_failure::Failure { kind: "crash".into(), resets_at: None }),
     };
@@ -6869,6 +6869,91 @@ async fn turn_failure_notices_to_one_sender_are_capped_then_one_suppression_line
     let line = got[cap].as_deref().expect("the first notice over the cap is the suppression line");
     assert!(line.contains(turn_failure::NOTICE_TAG) && line.contains("are suppressed for"), "{line}");
     assert!(got[cap + 1..].iter().all(Option::is_none), "nothing is sent after the suppression line: {got:?}");
+}
+
+/// The JSON of a turn-failure notice as its sender's agent received it.
+fn notice_of(text: &str) -> Value {
+    let body = turn_failure::sent_peer_body(text).unwrap();
+    serde_json::from_str(body.strip_prefix(turn_failure::NOTICE_TAG).unwrap().trim()).unwrap()
+}
+
+fn agent_update(kind: &str) -> code::acp::CodeEvent {
+    code::acp::CodeEvent::Update { update: json!({ "sessionUpdate": kind, "toolCallId": "c", "content": { "type": "text", "text": "ok" } }) }
+}
+
+fn turn_failed(id: &str, kind: &str) -> [code::acp::CodeEvent; 2] {
+    [
+        code::acp::CodeEvent::TurnFailed { prompt_id: id.into(), origin: "me".into(), kind: kind.into(), resets_at: None, reset_from_clock: false, facts: Default::default() },
+        code::acp::CodeEvent::PromptDone { stop_reason: json!("error"), stop_details: None },
+    ]
+}
+
+/// A long turn took in three messages from one sender and worked after the first two: its failure is
+/// one notice, which tells the message nothing followed from the ones it did follow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_turn_tells_each_sender_once_and_which_messages_it_had_reached() {
+    use code::acp::Delivery::{Sent, Steered};
+    let (n, _log) = logging_node("alpha-grouped-notice");
+    let (failing, sender, mut rx) = delivery_pair(&n);
+    let origin = format!("agent:{}:{}", n.state.mesh.node_id(), sender.id);
+    let mut events = vec![user_prompt("start", "me", Sent)];
+    for id in ["msg-a", "msg-b"] {
+        events.extend([user_prompt(id, &origin, Steered), agent_update("tool_call")]);
+    }
+    events.push(user_prompt("msg-c", &origin, Steered));
+    events.extend(turn_failed("start", "auth_required"));
+    for e in events {
+        emit(&n, &failing.id, e);
+    }
+    let texts = collect_prompts(&mut rx).await;
+    assert_eq!(texts.len(), 1, "one notice for the turn: {texts:#?}");
+    let notice = notice_of(&texts[0]);
+    let message = notice["message"].as_str().unwrap();
+    assert_eq!(notice["messageIds"], json!(["msg-c", "msg-a", "msg-b"]));
+    assert!(message.contains("Not started: msg-c."), "{message}");
+    assert!(message.contains("Read, and work may have started: msg-a, msg-b;"), "{message}");
+    assert!(!texts[0].contains("BODY-TEXT"), "no message text: {}", texts[0]);
+    // It counted as one towards the pair's cap.
+    for _ in 1..turn_failure::RATE_MAX {
+        assert_eq!(n.state.turn_notices.admit_notice(&failing.id, &sender.id, crate::now_secs()), turn_failure::Admit::Send);
+    }
+    assert_ne!(n.state.turn_notices.admit_notice(&failing.id, &sender.id, crate::now_secs()), turn_failure::Admit::Send);
+}
+
+/// Two senders in one turn each hear of their own messages only, also when the agent's process crashes.
+/// A message back in the queue is in nobody's notice, and neither is a notice that was in the turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_sender_of_a_crashed_turn_hears_of_its_own_messages() {
+    use code::acp::{CodeEvent, Delivery::{Queued, Sent, Steered}};
+    let (n, _log) = logging_node("alpha-two-senders");
+    let (failing, one, mut rx_one) = delivery_pair(&n);
+    let two = n.state.db.create_code_session(&n.dir.join("proj").to_string_lossy(), None, "grok", "default").unwrap();
+    let mut rx_two = n.state.code.attach_test_agent(&two.id);
+    let nid = n.state.mesh.node_id().to_owned();
+    let (from_one, from_two) = (format!("agent:{nid}:{}", one.id), format!("agent:{nid}:{}", two.id));
+    n.state.turn_notices.mark_notice("a-notice");
+    for e in [
+        user_prompt("one-a", &from_one, Sent),
+        user_prompt("one-queued", &from_one, Steered),
+        agent_update("agent_message_chunk"),
+        user_prompt("one-queued", &from_one, Queued),
+        user_prompt("two-a", &from_two, Steered),
+        user_prompt("a-notice", &from_two, Steered),
+        user_prompt("one-b", &from_one, Steered),
+        CodeEvent::Error { message: "SECRET-ERROR".into() },
+        CodeEvent::Status { state: "exited".into(), message: None },
+    ] {
+        emit(&n, &failing.id, e);
+    }
+    let (got_one, got_two) = tokio::join!(collect_prompts(&mut rx_one), collect_prompts(&mut rx_two));
+    assert_eq!((got_one.len(), got_two.len()), (1, 1), "{got_one:?} {got_two:?}");
+    let (to_one, to_two) = (notice_of(&got_one[0]), notice_of(&got_two[0]));
+    assert_eq!((&to_one["errorKind"], &to_one["messageIds"]), (&json!("adapter_crash"), &json!(["one-b", "one-a"])));
+    let message = to_one["message"].as_str().unwrap();
+    assert!(message.contains("Not started: one-b.") && message.contains("may have started: one-a;"), "{message}");
+    assert_eq!((&to_two["messageId"], &to_two["messageIds"]), (&json!("two-a"), &json!(["two-a"])));
+    assert!(to_two["message"].as_str().unwrap().contains("Not started: two-a."), "{to_two}");
+    assert!(!format!("{got_one:?}{got_two:?}").contains("SECRET-ERROR"));
 }
 
 /// pb-20261107-30 (advisor condition 2, NO LOOP): once the quit guard is set, deliveries to
@@ -7913,7 +7998,7 @@ fn failed_turn(n: &Node, source: &str, target: &str, id: &str, tool_calls: u32) 
         session_id: target.to_owned(),
         turn_id: "t".into(),
         outcome: "error",
-        messages: vec![turn_failure::TurnMessage { id: id.into(), origin, text: "do it".into() }],
+        messages: vec![turn_failure::TurnMessage { id: id.into(), origin, text: "do it".into(), acted: false }],
         tool_calls,
         failure: Some(turn_failure::Failure { kind: "crash".into(), resets_at: None }),
     }

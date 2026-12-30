@@ -170,7 +170,7 @@ impl Hit {
     }
 }
 
-pub(super) fn fmt_wait(secs: i64) -> String {
+pub(crate) fn fmt_wait(secs: i64) -> String {
     let m = (secs.max(60) + 59) / 60;
     match (m / 1440, m / 60 % 24, m % 60) {
         (0, 0, m) => format!("{m}m"),

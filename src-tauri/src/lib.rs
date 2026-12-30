@@ -4791,7 +4791,8 @@ fn cancel_reason_as_failure(state: &AppState, ended: &mut turn_failure::TurnEnde
 
 /// One more notice kind on the same channel as the drop notice (pb-20261107-30): the recipient's
 /// turn ended in a failure (a quota, a login, a crash) without an answer, so every origin sender of
-/// a message in that turn is told once, with structured fields and no error text. The detector is
+/// a message in that turn is told once, in one notice for all of its own (`NoticeGroups`), with
+/// structured fields and no error text. The detector is
 /// the turn lifecycle (`turn_failure`); this only maps the turn to its senders. A notice never
 /// bounces another (loop guard), and a message whose turn ended on a limit without a tool call is held
 /// until the reset (`usage_reset::hold_again`).
@@ -4799,6 +4800,7 @@ async fn notify_turn_failure(state: &AppState, ended: turn_failure::TurnEnded) {
     let Some(failure) = ended.failure.clone() else { return };
     let target_id = ended.session_id.as_str();
     let title = state.db.get_code_session(target_id).ok().flatten().map(|c| c.title).unwrap_or_else(|| target_id.to_owned());
+    let mut senders: Vec<(String, turn_failure::NoticeGroups)> = Vec::new();
     for m in ended.messages {
         let Some(sender) = m.origin.strip_prefix("agent:") else { continue };
         let Some((_, sender_session)) = sender.split_once(':') else { continue };
@@ -4824,6 +4826,21 @@ async fn notify_turn_failure(state: &AppState, ended: turn_failure::TurnEnded) {
         if !first {
             continue;
         }
+        let at = senders.iter().position(|(s, _)| s == sender_session).unwrap_or_else(|| {
+            senders.push((sender_session.to_owned(), Default::default()));
+            senders.len() - 1
+        });
+        let groups = &mut senders[at].1;
+        if held_until.is_some() {
+            groups.held.push(m.id);
+            groups.rewake_at = groups.rewake_at.max(held_until);
+        } else if m.acted {
+            groups.read.push(m.id);
+        } else {
+            groups.not_started.push(m.id);
+        }
+    }
+    for (sender_session, groups) in &senders {
         // The backstop that needs neither the text nor the id: a few notices per pair per window.
         match state.turn_notices.admit_notice(target_id, sender_session, now_secs()) {
             turn_failure::Admit::Send => {}
@@ -4833,7 +4850,9 @@ async fn notify_turn_failure(state: &AppState, ended: turn_failure::TurnEnded) {
                 continue;
             }
         }
-        let notice = turn_failure::notice_json(&m.id, target_id, &title, &failure, held_until);
+        let reset = failure.resets_at.map(turn_failure::reset_seconds).or(groups.rewake_at);
+        let reset = reset.and_then(|at| turn_failure::reset_text(at, now_secs()));
+        let notice = turn_failure::notice_json(groups, target_id, &title, &failure, reset.as_deref());
         let text = format!("{} {notice}", turn_failure::NOTICE_TAG);
         let sent = send_agent_message(state, state.mesh.node_id(), target_id, sender_session, &text).await;
         // Marked only once send returns: a local turn that fails before then has no id to guard
