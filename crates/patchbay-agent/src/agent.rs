@@ -1036,6 +1036,7 @@ mod tests {
         let logged = log.lock().unwrap().clone();
         assert_eq!(logged.matches("could not be confirmed ended").count(), 1, "{logged}");
         drop(to);
-        tokio::time::timeout(std::time::Duration::from_secs(5), serving).await.expect("the agent ends").unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), serving).await.expect("the agent ends").unwrap()
+            .expect_err("the end of the session reports the unconfirmed command");
     }
 }

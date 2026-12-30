@@ -149,7 +149,10 @@ impl Registry {
     }
 
     async fn kill_all_with_budgets(&self, timeout: Duration, done_timeout: Duration) -> Result<()> {
-        self.kill_shells(self.cancel_foreground(), timeout, done_timeout).await
+        let mut done = self.cancel_foreground();
+        // Also the background commands that are over: one whose ending was not confirmed is an error here.
+        done.extend(self.shells.lock().unwrap().values().map(|b| b.run.done.clone()));
+        self.kill_shells(done, timeout, done_timeout).await
     }
 
     /// Stop the background commands that still run, and wait for them and for what `done` tells of.
@@ -1066,6 +1069,30 @@ mod tests {
         assert_eq!((times_terminated(ended), times_terminated(running)), (0, 1));
     }
 
+    /// A second Stop has nothing left to act on; the end of the session still reports the command.
+    #[tokio::test]
+    async fn an_unconfirmed_command_is_still_reported_after_a_second_stop() {
+        let registry = Registry::default();
+        registry.add_unconfirmed_background();
+        assert!(registry.kill_background().await.is_err(), "the first stop reports it");
+        registry.kill_background().await.unwrap();
+        let error = registry.kill_all().await.expect_err("the end of the session reports it");
+        assert!(error.to_string().contains("refusing session reuse"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_session_end_reports_an_unconfirmed_command_without_stopping_it_again() {
+        let registry = Registry::default();
+        let kill = CancellationToken::new();
+        let run = Running { buf: Default::default(), pid: None, done: watch::channel(Some(-2)).1, kill: kill.clone() };
+        registry.shells.lock().unwrap().insert("unconfirmed".into(), Arc::new(Background { run, read: Mutex::new(0) }));
+        let (_, ended) = add_background(&registry, "ended", spawn_shell("exit 3", &std::env::temp_dir(), None, None).unwrap());
+        assert_eq!(wait_done(ended).await, 3);
+        let error = registry.kill_all().await.expect_err("the end of the session reports it");
+        assert!(error.to_string().contains("refusing session reuse"), "{error}");
+        assert!(!kill.is_cancelled(), "it is not told to stop again");
+    }
+
     /// The output of what a command left behind is still being read, so it is not reported ended yet.
     #[tokio::test]
     async fn stop_leaves_a_command_alone_once_its_shell_is_reaped() {
@@ -1164,15 +1191,16 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(5), "the command starts");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        // While this is held the call cannot take its command off the foreground list.
-        let foreground = session.shells.foreground.lock().unwrap();
-        let started = std::time::Instant::now();
-        while session.shells.shells.lock().unwrap().is_empty() && started.elapsed() < Duration::from_secs(3) {
-            session.shells.background_foreground();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let (listed, background) = (foreground.len(), session.shells.shells.lock().unwrap().len());
-        drop(foreground);
+        let (listed, background) = {
+            // While this is held the call cannot take its command off the foreground list.
+            let foreground = session.shells.foreground.lock().unwrap();
+            let started = std::time::Instant::now();
+            while session.shells.shells.lock().unwrap().is_empty() && started.elapsed() < Duration::from_secs(3) {
+                session.shells.background_foreground();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            (foreground.len(), session.shells.shells.lock().unwrap().len())
+        };
         call.await.unwrap();
         session.shells.kill_all().await.unwrap();
         assert_eq!((listed, background), (1, 1), "it is a background command before it leaves the foreground list");
