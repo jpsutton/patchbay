@@ -5390,9 +5390,25 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
-        // Without a session row nothing gets a standing approval.
-        db.delete_code_session(&worker.id).unwrap();
+        // Without a session row a worker asks whatever the saved rules; any other session follows them.
+        let command = "echo hi";
+        db.set_code_session_permission_mode(&worker.id, "default").unwrap();
+        assert!(!decide(&worker.id, "codex", command, true), "no saved rule");
+        for (c, k, p) in rule_sets(&wt, "execute", command).into_iter().flatten() {
+            let rule = db.add_permission_rule(&c, &k, &p).unwrap();
+            assert!(decide(&worker.id, "codex", command, true), "the rule matches: {rule:?}");
+            db.delete_permission_rule(&rule.id).unwrap();
+        }
+        for id in [&worker.id, &plain.id] {
+            db.delete_code_session(id).unwrap();
+        }
         assert!(!decide(&worker.id, "codex", "cat README", true));
+        for (c, k, p) in rule_sets(&wt, "execute", command).into_iter().flatten() {
+            let rule = db.add_permission_rule(&c, &k, &p).unwrap();
+            assert!(!decide(&worker.id, "codex", command, true), "worker without a row: {rule:?}");
+            assert!(decide(&plain.id, "codex", command, false), "other session without a row: {rule:?}");
+            db.delete_permission_rule(&rule.id).unwrap();
+        }
         let _ = std::fs::remove_dir_all(d);
     }
 
