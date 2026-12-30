@@ -110,7 +110,8 @@ pub struct Session {
     pub prompts: Mutex<Vec<PromptRec>>,
     /// Tokens subagents used, added to the turn's total when it ends.
     pub extra_usage: Mutex<Totals>,
-    pub shells: shell::Registry,
+    /// Shared, so a subagent's command can be stopped when the subagent itself is gone.
+    pub shells: Arc<shell::Registry>,
     pub mcp: tokio::sync::Mutex<Arc<McpSet>>,
     /// The `mcpServers` list `mcp` was built from, so a parked set can be rebuilt. `None` = no servers.
     pub mcp_cfg: Mutex<Option<Value>>,
@@ -235,7 +236,7 @@ impl Session {
             notified: Mutex::default(),
             prompts: Mutex::default(),
             extra_usage: Mutex::default(),
-            shells: shell::Registry::default(),
+            shells: Default::default(),
             mcp: tokio::sync::Mutex::new(Arc::new(McpSet::default())),
             mcp_cfg: Mutex::new(None),
             mcp_parked: AtomicBool::new(false),
@@ -430,7 +431,7 @@ impl Session {
             notified: Mutex::default(),
             prompts: Mutex::default(),
             extra_usage: Mutex::default(),
-            shells: shell::Registry::default(),
+            shells: Default::default(),
             mcp: tokio::sync::Mutex::new(self.mcp.lock().await.clone()),
             mcp_cfg: Mutex::new(None),
             mcp_parked: AtomicBool::new(false),

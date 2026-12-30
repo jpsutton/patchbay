@@ -178,6 +178,14 @@ impl Registry {
     pub(crate) fn add_unconfirmed_foreground(&self) {
         self.foreground.lock().unwrap().push((CancellationToken::new(), watch::channel(Some(-2)).1));
     }
+
+    /// A foreground command that ends when the test says so: what stops it, and what reports its end.
+    #[cfg(test)]
+    pub(crate) fn add_held_foreground(&self) -> (CancellationToken, watch::Sender<Option<i32>>) {
+        let (kill, (end, done)) = (CancellationToken::new(), watch::channel(None));
+        self.foreground.lock().unwrap().push((kill.clone(), done));
+        (kill, end)
+    }
 }
 
 fn shell_program() -> (&'static str, &'static str) {

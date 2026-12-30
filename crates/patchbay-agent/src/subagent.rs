@@ -182,6 +182,8 @@ pub struct SubAgent {
     pub cancel: Mutex<CancellationToken>,
     pub worktree: Mutex<Option<Worktree>>,
     pub background: AtomicBool,
+    /// Its last run is over and its worktree is being closed, or was; a new run clears it.
+    pub closing: AtomicBool,
     /// A background run's task, so a stop can abort one that ignores its cancel token.
     pub run: Mutex<Option<tokio::task::AbortHandle>>,
 }

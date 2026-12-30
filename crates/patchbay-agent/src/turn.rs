@@ -2528,6 +2528,7 @@ mod tests {
             cancel: Default::default(),
             worktree: Default::default(),
             background: Default::default(),
+            closing: Default::default(),
             run: Default::default(),
         });
         let result = subagent::run(&parent, &agent, &CancellationToken::new()).await;
