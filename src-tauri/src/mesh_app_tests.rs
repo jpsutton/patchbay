@@ -11814,6 +11814,8 @@ async fn a_role_prompt_pins_over_an_automatic_title_the_gateway_has_not_seen() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_phone_cannot_supply_a_role_title_in_remote_code() {
     let a = node("alpha-role-field");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
     let full = online_remote(&a, "full-role-field").await;
     let session = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "grok", "default").unwrap();
     let mut agent = a.state.code.attach_test_agent(&session.id);
