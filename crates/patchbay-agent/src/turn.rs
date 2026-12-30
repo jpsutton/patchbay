@@ -2019,6 +2019,7 @@ mod tests {
         let status_line = match status {
             200 => "HTTP/1.1 200 OK",
             400 => "HTTP/1.1 400 Bad Request",
+            401 => "HTTP/1.1 401 Unauthorized",
             413 => "HTTP/1.1 413 Payload Too Large",
             429 => "HTTP/1.1 429 Too Many Requests",
             _ => "HTTP/1.1 500 Internal Server Error",
@@ -2425,7 +2426,8 @@ mod tests {
         }
     }
 
-    /// Serve one scripted reply per request: `Some(status)` a bare error, `None` a summary stream.
+    /// Serve one scripted reply per request: `Some(status)` a bare error (a 400 names a bad image),
+    /// `None` a summary stream.
     /// Returns the port and every request body seen.
     async fn serve_script(script: Vec<Option<u16>>) -> (u16, Arc<std::sync::Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2438,6 +2440,7 @@ mod tests {
                 let (_, body) = read_http_request(&mut sock).await;
                 seen.lock().unwrap().push(body);
                 match step {
+                    Some(400) => write_http_response(&mut sock, 400, "text/plain", "Could not process image").await,
                     Some(status) => write_http_response(&mut sock, status, "text/plain", "").await,
                     None => write_sse_response(&mut sock, "summary of earlier work").await,
                 }
@@ -2656,6 +2659,60 @@ mod tests {
         crate::compact::compact(&session, &mc, None, &CancellationToken::new()).await.unwrap();
         assert_eq!(bodies.lock().unwrap().len(), 2);
         let _ = server.await;
+    }
+
+    /// Compact a history that holds an image: the result, every request body, and the history after.
+    async fn run_scripted_compact(script: Vec<Option<u16>>, name: &str) -> (Result<(), String>, Vec<String>, Vec<Message>) {
+        let (port, bodies, server) = serve_script(script).await;
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let host = Arc::new(MockOverflowHost { base_url: format!("http://127.0.0.1:{port}/v1"), window: None, max_steps: None });
+        let mc = crate::host::Host::model_client(host.as_ref(), "mock-model").await.unwrap();
+        let cwd = crate::test_dir::TestDir::new(name);
+        let session = Session::new(name.into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
+        session.state.lock().await.messages = image_history();
+        let result = crate::compact::compact(&session, &mc, None, &CancellationToken::new()).await;
+        server.abort();
+        let seen = bodies.lock().unwrap().clone();
+        let messages = session.state.lock().await.messages.clone();
+        (result, seen, messages)
+    }
+
+    fn image_history() -> Vec<Message> {
+        let image = Part::Image { mime: "image/png".into(), data: "QUJD".into() };
+        vec![Message::with_parts(patchbay_llm::Role::User, vec![Part::Text("look".into()), image]), Message::assistant("older reply")]
+    }
+
+    #[tokio::test]
+    async fn plain_400_during_compact_retries_without_images() {
+        let (result, bodies, messages) = run_scripted_compact(vec![Some(400), None, None], "compact-400").await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].contains("QUJD"), "{}", bodies[0]);
+        assert!(!bodies[1].contains("QUJD") && bodies[1].contains("[image]"), "{}", bodies[1]);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].text().contains("summary of earlier work"), "{messages:?}");
+    }
+
+    #[tokio::test]
+    async fn plain_400_twice_during_compact_shows_the_error() {
+        // The third step would serve a second trimmed request, not refuse it.
+        let (result, bodies, messages) = run_scripted_compact(vec![Some(400), Some(400), None], "compact-400-twice").await;
+        assert_eq!(bodies.len(), 2);
+        let err = result.unwrap_err();
+        assert!(err.starts_with("could not summarize: ") && err.contains("HTTP 400"), "{err}");
+        assert_eq!(messages, image_history());
+    }
+
+    #[tokio::test]
+    async fn other_statuses_during_compact_send_no_trimmed_request() {
+        for status in [401, 500] {
+            let (result, bodies, messages) = run_scripted_compact(vec![Some(status), None], "compact-other-status").await;
+            let err = result.unwrap_err();
+            assert!(err.contains(&format!("HTTP {status}")), "{err}");
+            assert_eq!(bodies.iter().filter(|b| !b.contains("QUJD")).count(), 0, "HTTP {status} must not be trimmed");
+            assert_eq!(messages, image_history());
+        }
     }
 
     #[tokio::test]
