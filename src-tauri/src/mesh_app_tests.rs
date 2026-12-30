@@ -11482,6 +11482,34 @@ async fn a_role_restart_dates_a_role_title_again_and_copies_others_with_their_fl
     assert!(title.starts_with("Steward: proj - ") && manual, "{title}");
 }
 
+/// pb-20261230-02: the same for a role a phone applied, whose title the session's host cleans and cuts: the restart
+/// makes the title again, with the folder's real name, instead of copying the changed one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_makes_a_role_title_from_a_phone_again_in_a_long_or_emoji_folder() {
+    let a = node("alpha-role-phone-folder");
+    a.state.mesh.create(PASS, "a").unwrap();
+    until("listener", 5, || a.state.mesh.bound_port().is_some()).await;
+    let full = online_remote(&a, "full-folder").await;
+    let role = a.state.db.save_library_role(None, "Plain", "plain text", false, None, None).unwrap();
+    let mut kept = Vec::new();
+    for folder in ["p".repeat(65), "p".repeat(90), "❤\u{fe0f} app".into(), "👩\u{200d}💻 app".into()] {
+        let proj = a.dir.join(&folder);
+        std::fs::create_dir_all(&proj).unwrap();
+        let id = a.state.db.create_code_session(&proj.to_string_lossy(), None, "grok", "default").unwrap().id;
+        crate::teams::start_agent(&a.state, &id).await.unwrap();
+        full.client.rpc("remote.apply_session_role", json!({ "id": id, "roleId": role.id })).await.unwrap();
+        let stored = a.state.db.get_code_session(&id).unwrap().unwrap();
+        assert!(stored.title.starts_with('P') && stored.title_manual, "{:?}", stored.title);
+        let new = roles_restart(&a, &id).await.unwrap();
+        assert!(new.title_manual, "{:?}", new.title);
+        let date = new.title.split_once(&format!(": {folder} - ")).map(|(_, date)| date);
+        if !date.is_some_and(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok()) {
+            kept.push(new.title);
+        }
+    }
+    assert!(kept.is_empty(), "kept the old titles {kept:#?}");
+}
+
 /// pb-20261224-35: a team member's restart copies the title as typed or automatic too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_team_restart_copies_a_title_with_its_flag() {
