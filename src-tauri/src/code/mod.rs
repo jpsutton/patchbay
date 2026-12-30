@@ -178,6 +178,9 @@ pub struct CodeManager {
     /// Tests: `start` attaches a stand-in agent and hands its commands out here instead of spawning one.
     #[cfg(test)]
     pub test_started: Mutex<Option<mpsc::UnboundedSender<(String, mpsc::UnboundedReceiver<AgentCmd>)>>>,
+    /// Tests: answers whether an agent's process group still exists, in place of the real check.
+    #[cfg(test)]
+    test_group_exists: Mutex<Option<Arc<dyn Fn(u32) -> Result<bool> + Send + Sync>>>,
     #[cfg(test)]
     pub before_second_gate: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Tests: runs once, just before a session being created gets its `created_by`.
@@ -723,11 +726,14 @@ impl CodeManager {
         })?;
         let known_worker = crate::teams::allow::daemon_knows_worker_session(code_session_id)
             || self.process_launched_as_worker(code_session_id);
-        let (stopped, worker_pgid) = self.stop_and_wait_with_group(
-            code_session_id,
-            std::time::Duration::from_millis(acp::AGENT_MANAGER_STOP_MS),
-            scheduled_run.map(|_| &current),
-        )?;
+        let (stopped, worker_pgid) = match self.recheck_failed_stop(code_session_id, &current)? {
+            Some(rechecked) => rechecked,
+            None => self.stop_and_wait_with_group(
+                code_session_id,
+                std::time::Duration::from_millis(acp::AGENT_MANAGER_STOP_MS),
+                scheduled_run.map(|_| &current),
+            )?,
+        };
         if stopped {
             // The old agent is confirmed gone: a scheduled run's stop marker for it must not carry over to the next.
             crate::scheduler::stop_confirmed(code_session_id);
@@ -1041,6 +1047,55 @@ impl CodeManager {
         self.invalidate_generation(code_session_id);
         self.stop_and_wait_with_group(code_session_id, timeout, None)
             .is_ok_and(|(stopped, _)| stopped)
+    }
+
+    /// Look again, once, at an agent that ended without its process group being confirmed gone. The
+    /// stored id may belong to other processes by now: it is only looked up, never signalled, and a
+    /// group that still exists (or can't be checked) stays refused. `None`: nothing to look at again.
+    fn recheck_failed_stop(&self, code_session_id: &str, generation: &LaunchGeneration) -> Result<Option<(bool, Option<u32>)>> {
+        let (checked, pgid) = {
+            let agents = self.agents.lock().unwrap();
+            let Some(agent) = agents.get(code_session_id) else { return Ok(None) };
+            let pgid = agent.process_group.load(Ordering::SeqCst);
+            if pgid <= 1 || !agent.thread.is_finished() || !agent.group_stop_failed.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            (agent.group_stop_failed.clone(), pgid)
+        };
+        // No lock is held here: other sessions keep working during the check.
+        match self.group_exists(pgid) {
+            Ok(false) => {}
+            Ok(true) => return Ok(Some((false, Some(pgid)))),
+            Err(e) => {
+                tracing::warn!(pgid, "could not check the old agent's process group again: {e:#}");
+                return Ok(Some((false, Some(pgid))));
+            }
+        }
+        // A newer start may have replaced the agent meanwhile; then this one is over.
+        let launch = self.lock_current_generation(generation)?;
+        let mut agents = self.agents.lock().unwrap();
+        if agents.get(code_session_id).is_some_and(|a| !Arc::ptr_eq(&a.group_stop_failed, &checked)) {
+            anyhow::bail!("the agent was replaced while its old process group was being checked");
+        }
+        let old = agents.remove(code_session_id);
+        drop(agents);
+        drop(launch);
+        if let Some(old) = old {
+            let _ = old.thread.join();
+        }
+        Ok(Some((true, Some(pgid))))
+    }
+
+    #[cfg(not(test))]
+    fn group_exists(&self, pgid: u32) -> Result<bool> {
+        acp::agent_group_exists(pgid)
+    }
+
+    /// Tests use made-up group ids, which may be real on this machine: unknown unless a test answers.
+    #[cfg(test)]
+    fn group_exists(&self, pgid: u32) -> Result<bool> {
+        let check = self.test_group_exists.lock().unwrap().clone();
+        check.ok_or_else(|| anyhow!("no process-group check in this test"))?(pgid)
     }
 
     fn stop_and_wait_with_group(
@@ -1422,6 +1477,135 @@ mod tests {
                 .unwrap()
                 .contains_key("uncertain-agent")
         );
+    }
+
+    #[test]
+    fn next_message_starts_agent_after_failed_group_stop_is_confirmed_gone() {
+        retry_failed_group_stop(Ok(false));
+    }
+
+    #[test]
+    fn next_message_refuses_failed_group_stop_while_group_exists() {
+        retry_failed_group_stop(Ok(true));
+    }
+
+    #[test]
+    fn next_message_refuses_failed_group_stop_when_probe_cannot_confirm_exit() {
+        retry_failed_group_stop(Err(anyhow!("could not verify process group")));
+    }
+
+    #[test]
+    fn overlapping_group_rechecks_keep_the_replacement_agent() {
+        let manager = CodeManager::default();
+        let dir = crate::test_support::TestDir::new("pb-code", "overlapping-group-rechecks");
+        let db = Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
+        let session = db.create_code_session(&dir.to_string_lossy(), None, "grok", "auto").unwrap();
+        let _old_rx = attach_failed_group(&manager, &session.id).0;
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let first_probe = Mutex::new(Some(release_rx));
+        *manager.test_group_exists.lock().unwrap() = Some(Arc::new(move |_| {
+            let release = first_probe.lock().unwrap().take();
+            if let Some(release) = release {
+                entered_tx.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            Ok(false)
+        }));
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        *manager.test_started.lock().unwrap() = Some(started_tx);
+
+        let start = || manager.start(Arc::new(|_| {}), db.clone(), &dir, &session.id, None);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(&start);
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let second = start();
+            release_tx.send(()).unwrap();
+            second.unwrap();
+            assert!(first.join().unwrap().is_err());
+        });
+        let (id, mut new_rx) = started_rx.try_recv().unwrap();
+        assert_eq!(id, session.id);
+        assert!(matches!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(matches!(new_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(manager.is_running(&id));
+    }
+
+    fn retry_failed_group_stop(probe_result: Result<bool>) {
+        let manager = CodeManager::default();
+        let dir = crate::test_support::TestDir::new("pb-code", "retry-group-stop");
+        let db = Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
+        let session = db.create_code_session(&dir.to_string_lossy(), None, "grok", "auto").unwrap();
+        let (mut old_rx, stop_requested) = attach_failed_group(&manager, &session.id);
+
+        let should_start = matches!(&probe_result, Ok(false));
+        let (checked_tx, checked_rx) = std::sync::mpsc::channel();
+        let probe_result = Mutex::new(Some(probe_result));
+        *manager.test_group_exists.lock().unwrap() = Some(Arc::new(move |pgid| {
+            checked_tx.send(pgid).unwrap();
+            probe_result.lock().unwrap().take().unwrap()
+        }));
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        *manager.test_started.lock().unwrap() = Some(started_tx);
+
+        let result = manager.start(Arc::new(|_| {}), db, &dir, &session.id, None);
+        if should_start {
+            result.unwrap();
+            let (id, mut new_rx) = started_rx.try_recv().unwrap();
+            assert_eq!(id, session.id);
+            manager.send(&id, AgentCmd::Prompt { msg: user_msg("hello"), force: false, reply: None }).unwrap();
+            assert!(matches!(new_rx.try_recv(), Ok(AgentCmd::Prompt { .. })));
+            assert!(matches!(old_rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)));
+        } else {
+            assert_eq!(result.unwrap_err().to_string(),
+                "agent could not be stopped (pid 456); restart Patchbay before trying again");
+            assert!(manager.agents.lock().unwrap().contains_key(&session.id));
+            assert!(matches!(old_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        }
+        assert!(!stop_requested.load(Ordering::SeqCst));
+        assert!(matches!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert_eq!(checked_rx.try_recv().unwrap(), 456);
+    }
+
+    /// The real check, on a group this test owns.
+    #[cfg(unix)]
+    #[test]
+    fn failed_group_stop_is_rechecked_against_the_real_process_group() {
+        use std::os::unix::process::CommandExt;
+        let manager = CodeManager::default();
+        let dir = crate::test_support::TestDir::new("pb-code", "real-group-recheck");
+        let db = Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
+        let session = db.create_code_session(&dir.to_string_lossy(), None, "grok", "auto").unwrap();
+        let mut child = std::process::Command::new("/bin/sleep").arg("600").process_group(0).spawn().unwrap();
+        let _old_rx = attach_failed_group(&manager, &session.id).0;
+        manager.agents.lock().unwrap()[&session.id].process_group.store(child.id(), Ordering::SeqCst);
+        *manager.test_group_exists.lock().unwrap() = Some(Arc::new(acp::agent_group_exists));
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        *manager.test_started.lock().unwrap() = Some(started_tx);
+        let start = || manager.start(Arc::new(|_| {}), db.clone(), &dir, &session.id, None);
+
+        let refused = start();
+        let survived = child.try_wait().unwrap().is_none();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(refused.unwrap_err().to_string().contains("restart Patchbay before trying again"));
+        assert!(survived, "the recheck must not signal the group");
+        assert!(started_rx.try_recv().is_err());
+        start().unwrap();
+        assert_eq!(started_rx.try_recv().unwrap().0, session.id);
+    }
+
+    fn attach_failed_group(manager: &CodeManager, id: &str) -> (mpsc::UnboundedReceiver<AgentCmd>, Arc<AtomicBool>) {
+        let (mut agent, rx) = CodeManager::test_agent();
+        let stop_requested = agent.stop_requested.clone();
+        agent.stopping = true;
+        agent.process_group.store(456, Ordering::SeqCst);
+        agent.group_stop_failed.store(true, Ordering::SeqCst);
+        while !agent.thread.is_finished() {
+            std::thread::yield_now();
+        }
+        manager.agents.lock().unwrap().insert(id.into(), agent);
+        (rx, stop_requested)
     }
 
     #[cfg(unix)]

@@ -4251,6 +4251,26 @@ pub(crate) async fn agent_group_has_live_members(pgid: u32) -> anyhow::Result<bo
     }))
 }
 
+/// [`agent_group_has_live_members`] for blocking code, on its own thread because the caller may be
+/// inside a runtime.
+#[cfg(unix)]
+pub(crate) fn agent_group_exists(pgid: u32) -> anyhow::Result<bool> {
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("create process-group verification runtime")?
+            .block_on(agent_group_has_live_members(pgid))
+    })
+    .join()
+    .map_err(|_| anyhow!("process-group verification panicked"))?
+}
+
+#[cfg(not(unix))]
+pub(crate) fn agent_group_exists(_pgid: u32) -> anyhow::Result<bool> {
+    anyhow::bail!("process groups can't be checked on this platform")
+}
+
 #[cfg(not(unix))]
 async fn terminate_agent_group(_pgid: u32) -> anyhow::Result<()> { Ok(()) }
 
