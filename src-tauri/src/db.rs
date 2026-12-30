@@ -2339,7 +2339,7 @@ impl Db {
         Ok(n > 0)
     }
 
-    /// Pin a role title while preserving any rename that arrived during prompt delivery.
+    /// Pin a role title while preserving an existing manual title.
     pub(crate) fn pin_code_session_title_if_automatic(
         &self,
         id: &str,

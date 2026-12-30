@@ -11440,13 +11440,9 @@ async fn a_role_applied_from_a_phone_keeps_a_title_the_session_has() {
     let (reached, release) = crate::hold_next_in("prompt", &b.state.data_dir);
     let typing = async {
         tokio::time::timeout(Duration::from_secs(20), reached.notified()).await.expect("the message reached B");
-        // Type after A sees B's prompt title, then let the rename reach B while delivery is still held.
-        until("the automatic title reaches A", 10, || named(&a, &id).0 == "plain text").await;
+        // Type after A sees B's role title so the rename has a newer sync clock.
+        until("the role title reaches A", 10, || named(&a, &id).0.starts_with("Plain: proj - ")).await;
         a.state.db.set_code_session_title(&id, "typed meanwhile", true).unwrap();
-        until("the typed title reaches B", 10, || {
-            named(&b, &id) == ("typed meanwhile".into(), true)
-        })
-        .await;
         release.notify_one();
     };
     let (applied, ()) = tokio::join!(apply(&id), typing);
@@ -11784,6 +11780,69 @@ async fn a_role_applied_from_a_phone_is_judged_by_the_sessions_host_as_the_phone
     for n in [&a, &b] {
         assert!(!n.state.db.get_code_session(&theirs).unwrap().unwrap().title.starts_with("Plain:"), "named although the message was refused");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_prompt_pins_over_an_automatic_title_the_gateway_has_not_seen() {
+    let (a, b) = (node("alpha-role-stale"), node("bravo-role-stale"));
+    link(&a, &b).await;
+    let full = online_remote(&a, "full-role-stale").await;
+    let pid = full.client.node_id();
+    until("B holds the phone's record", 10, || members::get(&b.state.db, &pid).unwrap().is_some()).await;
+    let bn = b.state.mesh.node_id();
+    let made = full.client.rpc("remote.create_code_session", json!({
+        "host": bn, "cwd": b.dir.to_string_lossy(), "agent": "grok",
+    })).await.unwrap();
+    let id = made["id"].as_str().unwrap();
+    until("A has the unnamed session", 10, || {
+        a.state.db.get_code_session(id).unwrap().is_some_and(|s| code::titles::unnamed(&s))
+    }).await;
+    // Capture what the gateway would send before the host gets a title of its own.
+    let params = json!({
+        "id": id, "text": "role prompt", "origin": pid,
+        "roleTitle": format!("\u{200b}Plain:\n{}", "é".repeat(80)),
+    });
+    assert!(b.state.db.set_code_session_title(id, "earlier prompt", false).unwrap());
+    let mut agent = b.state.code.attach_test_agent(id);
+    let (reply, _) = tokio::join!(a.state.mesh.rpc(bn, "code.prompt", params), take_agent_message(&mut agent));
+    assert_eq!(reply.unwrap()["roleTitleHandled"], true);
+    let session = b.state.db.get_code_session(id).unwrap().unwrap();
+    assert!(session.title_manual);
+    assert_eq!(session.title, format!("Plain: {}…", "é".repeat(73)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_cannot_supply_a_role_title_in_remote_code() {
+    let a = node("alpha-role-field");
+    let full = online_remote(&a, "full-role-field").await;
+    let session = a.state.db.create_code_session(&a.dir.to_string_lossy(), None, "grok", "default").unwrap();
+    let mut agent = a.state.code.attach_test_agent(&session.id);
+    let params = json!({ "method": "code.prompt", "params": {
+        "id": session.id, "text": "ordinary prompt", "roleTitle": "supplied title",
+    }});
+    let (reply, _) = tokio::join!(full.client.rpc("remote.code", params), take_agent_message(&mut agent));
+    assert!(reply.unwrap().is_null());
+    let session = a.state.db.get_code_session(&session.id).unwrap().unwrap();
+    assert_eq!((session.title.as_str(), session.title_manual), ("ordinary prompt", false));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_ignores_a_role_title_for_a_limited_origin() {
+    let (a, b) = (node("alpha-role-limited"), node("bravo-role-limited"));
+    link(&a, &b).await;
+    let (_phone, pid) = scoped_phone(&a, "own", "own-role-field").await;
+    until("B holds the scoped record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    let session = b.state.db.create_code_session(&b.dir.to_string_lossy(), None, "grok", "default").unwrap();
+    b.state.db.set_code_session_owner(&session.id, &format!("phone:{pid}")).unwrap();
+    let mut agent = b.state.code.attach_test_agent(&session.id);
+    let params = json!({ "id": session.id, "origin": pid, "scope": "own",
+        "text": "ordinary prompt", "roleTitle": "supplied title",
+    });
+    let prompt = a.state.mesh.rpc(b.state.mesh.node_id(), "code.prompt", params);
+    let (reply, _) = tokio::join!(prompt, take_agent_message(&mut agent));
+    assert!(reply.unwrap().is_null());
+    let session = b.state.db.get_code_session(&session.id).unwrap().unwrap();
+    assert_eq!((session.title.as_str(), session.title_manual), ("ordinary prompt", false));
 }
 
 /// An older host reads only the original prompt fields and answers with null.
@@ -12388,7 +12447,7 @@ async fn only_the_schedulers_own_prompt_reaches_an_open_scheduled_run() {
     let prompt = |origin: &str, force: bool, limited: bool| {
         let (state, id, origin) = (a.state.clone(), run.id.clone(), origin.to_owned());
         async move {
-            tokio::time::timeout(soon, code_prompt_as(&state, id, "hello".into(), Vec::new(), Vec::new(), origin, None, force, limited))
+            tokio::time::timeout(soon, code_prompt_as(&state, id, "hello".into(), Vec::new(), Vec::new(), origin, None, force, limited, None))
                 .await
                 .expect("the prompt must be refused at once, not delivered")
         }
@@ -12813,7 +12872,7 @@ async fn a_peer_cannot_use_the_schedulers_origin() {
     assert!(err.contains("cannot come from another computer"), "{err}");
     // The scheduler's own prompt, from this process, is delivered.
     let (r, got) = tokio::join!(
-        code_prompt_as(&a.state, run.id.clone(), "scheduled text".into(), Vec::new(), Vec::new(), own.clone(), None, false, false),
+        code_prompt_as(&a.state, run.id.clone(), "scheduled text".into(), Vec::new(), Vec::new(), own.clone(), None, false, false, None),
         take_agent_message(&mut rx)
     );
     r.unwrap();

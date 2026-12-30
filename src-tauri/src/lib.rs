@@ -3479,7 +3479,7 @@ async fn code_prompt_local(
     prompt_id: Option<String>,
     force: bool,
 ) -> anyhow::Result<code::acp::Delivery> {
-    code_prompt_as(state, id, text, attachment_ids, mentions, origin, prompt_id, force, false).await
+    code_prompt_as(state, id, text, attachment_ids, mentions, origin, prompt_id, force, false, None).await
 }
 
 const AGENT_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 5 } else { 60 });
@@ -3497,6 +3497,7 @@ async fn code_prompt_as(
     prompt_id: Option<String>,
     force: bool,
     limited: bool,
+    role_title: Option<&str>,
 ) -> anyhow::Result<code::acp::Delivery> {
     ensure_local_host(state, &id)?;
     // Held until the agent has taken this prompt: a switch to a ChatGPT sign-in waits for it (chatgpt_fence::admission).
@@ -3573,7 +3574,10 @@ async fn code_prompt_as(
     }
     // Bumps updated_at so the session sorts to the top of the sidebar.
     state.db.update_code_session(&id, None, None, None)?;
-    if let Some(s) = state.db.get_code_session(&id)?
+    if let Some(title) = role_title {
+        // A failed send leaves the pinned title without a role label.
+        roles::pin_phone_role_title(state, &id, title)?;
+    } else if let Some(s) = state.db.get_code_session(&id)?
         && let Some(t) = code::titles::first_line_title(&s, if text.trim().is_empty() { atts.first().map_or("", |a| a.name.as_str()) } else { &text })
     {
         set_auto_title(state, &id, &t);
@@ -3763,8 +3767,14 @@ pub(crate) async fn archive_agent_sessions(state: &AppState, caller: &str, args:
     Ok(serde_json::json!({ "dryRun": dry_run, "results": results }))
 }
 
-/// Longest title an agent may give its session, in characters: the same as other automatic titles.
-const AGENT_TITLE_CAP: usize = 80;
+/// Character limit before the ellipsis for agent-supplied and forwarded role titles.
+const CODE_TITLE_CAP: usize = 80;
+
+fn clean_code_title(title: &str) -> String {
+    // Invisible characters go first, so none can hide a forged tag from the check after it.
+    let flat: String = title.chars().map(|c| if roles::blank_in_title(c) { ' ' } else { c }).collect();
+    chat::clip(teams::strip_forged_tags(&flat).trim(), CODE_TITLE_CAP)
+}
 
 /// The agent tool `rename_agent_session`: the calling session's own title, stored as automatic. A typed title stays:
 /// the database refuses it in the same statement as the write, so a person's rename at that moment wins.
@@ -3773,9 +3783,7 @@ pub(crate) fn rename_agent_session(state: &AppState, caller: &str, title: &str) 
     if teams::is_member(state, caller) {
         anyhow::bail!("active team members cannot rename their session");
     }
-    // Invisible characters go first, so none can hide a forged tag from the check after it.
-    let flat: String = title.chars().map(|c| if roles::blank_in_title(c) { ' ' } else { c }).collect();
-    let title = chat::clip(teams::strip_forged_tags(&flat).trim(), AGENT_TITLE_CAP);
+    let title = clean_code_title(title);
     if title.is_empty() {
         anyhow::bail!("title cannot be empty");
     }
@@ -5850,15 +5858,12 @@ impl mesh::RpcHandler for MeshRpc {
                 let limited = gateway::origin_is_limited(&state.db, &p)?;
                 let role_title = p["roleTitle"]
                     .as_str()
-                    .filter(|_| !limited && p["origin"].is_string());
-                let was_unnamed = role_title.is_some()
-                    && state
-                        .db
-                        .get_code_session(&id)?
-                        .is_some_and(|s| code::titles::unnamed(&s));
+                    .filter(|_| !limited && p["origin"].is_string())
+                    .map(clean_code_title)
+                    .filter(|title| !title.is_empty());
                 code_prompt_as(
                     state,
-                    id.clone(),
+                    id,
                     text,
                     atts,
                     mentions,
@@ -5866,14 +5871,10 @@ impl mesh::RpcHandler for MeshRpc {
                     prompt_id,
                     force,
                     limited,
+                    role_title.as_deref(),
                 )
                 .await?;
-                if let Some(title) = role_title {
-                    // The prompt can write the first-line title during delivery. Pin the role title here so both
-                    // writes have the same origin. A rename that arrived during delivery still takes precedence.
-                    if was_unnamed {
-                        roles::pin_phone_role_title(state, &id, title)?;
-                    }
+                if role_title.is_some() {
                     return Ok(json!({ "roleTitleHandled": true }));
                 }
                 Ok(Value::Null)

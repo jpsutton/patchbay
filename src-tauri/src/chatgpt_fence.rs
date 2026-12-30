@@ -791,7 +791,7 @@ mod tests {
         }
         // The real entry: a forwarded mesh prompt (steered or queued alike) into a local ChatGPT session.
         for force in [false, true] {
-            let e = crate::code_prompt_as(&fx.state, s.id.clone(), "hi".into(), vec![], vec![], "peer-node".into(), None, force, false)
+            let e = crate::code_prompt_as(&fx.state, s.id.clone(), "hi".into(), vec![], vec![], "peer-node".into(), None, force, false, None)
                 .await
                 .unwrap_err();
             assert_eq!(e.to_string(), FENCED, "forwarded, force={force}");

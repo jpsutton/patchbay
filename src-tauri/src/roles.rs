@@ -177,8 +177,8 @@ pub(crate) fn first_prompt(role: &LibraryRole, predecessor: Option<&Predecessor>
 ///
 /// The role is applied by: title it if it has no name yet, label it, then send the first prompt through the normal
 /// prompt path (which routes to the session's host). `phone`: the phone that asked. Its prompt goes the way a
-/// message typed on it does, under its own name, so the host holds it to that phone's access; the label and the
-/// title are written only once the host has accepted that message.
+/// message typed on it does, under its own name, so the host holds it to that phone's access. The host titles
+/// the session before delivery, and the gateway labels it after delivery succeeds.
 async fn apply_role(state: &AppState, id: &str, role: &LibraryRole, takes_over: Option<&str>, phone: Option<&str>) -> Result<()> {
     let predecessor = match takes_over {
         None => None,
