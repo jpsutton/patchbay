@@ -1175,8 +1175,8 @@ pub fn decide_session_auto_approve_as(
     ) {
         return None;
     }
-    // A worker whose saved agent is no longer the one that was started asks.
-    if process_launched_as_worker && row.as_ref().is_some_and(|s| s.agent != agent) {
+    // A worker asks when its session row is missing or names another agent than the one that was started.
+    if process_launched_as_worker && !same_agent {
         return None;
     }
     // An unattended scheduled run gets no standing team approval: the default-mode rules decide, and the
