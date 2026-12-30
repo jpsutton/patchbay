@@ -984,6 +984,83 @@ try {
     hung.resolve();
     await quiet();
   }), both(oldTexts, newTexts, secondTexts));
+  // One link to the host, shared by all writes still open; the host call gives up after 60 s. The clock
+  // is a counter of seconds, so nothing here depends on how fast the test runs.
+  const slowLink = async (alone, steps) => {
+    const real = [globalThis.setTimeout, globalThis.clearTimeout];
+    const timers = new Map();
+    let [now, next, open, writes] = [0, 0, [], 0];
+    globalThis.setTimeout = (f, ms = 0) => (timers.set(++next, { f, at: now + ms / 1000 }), next);
+    globalThis.clearTimeout = (id) => void timers.delete(id);
+    beforeWrite = () => new Promise((land, fail) => { writes++; open.push({ left: alone, since: now, land, fail }); });
+    const pass = async (seconds) => {
+      for (const end = now + seconds; now < end; ) {
+        now++;
+        const share = 1 / open.length;
+        const busy = open;
+        open = [];
+        for (const w of busy) {
+          w.left -= share;
+          if (w.left <= 1e-9) w.land();
+          else if (now - w.since >= 60) w.fail(new Error("the host did not answer"));
+          else open.push(w);
+        }
+        await settle();
+        for (const [id, t] of [...timers]) if (t.at <= now && timers.delete(id)) t.f();
+        await settle();
+      }
+    };
+    try {
+      useStore = await newWindow(server);
+      await steps(pass);
+      await pass(240);
+      const sent = writes;
+      await pass(600);
+      assert.equal(writes, sent, "no writes once nothing changes");
+      assert.equal(open.length, 0, "no write still open");
+      return writes;
+    } finally {
+      [globalThis.setTimeout, globalThis.clearTimeout] = real;
+      beforeWrite = undefined;
+    }
+  };
+  for (const [alone, turns] of [[12, 4], [24, 2], [28, 4], [28, 5]]) {
+    await check(`5.1 writes of ${alone} s, ${turns} turns 10 s apart`, async () => {
+      const writes = await slowLink(alone, async (pass) => {
+        await open();
+        for (const events of five.slice(0, turns)) {
+          live(...events);
+          await pass(10);
+        }
+      });
+      assert(writes <= 2 * turns, `${writes} writes`);
+    }, both(oldTexts, ...fiveTexts.slice(0, turns)));
+  }
+  await check("5.1 writes of 28 s with a rewind between the turns", async () => {
+    const writes = await slowLink(28, async (pass) => {
+      await open();
+      live(...turn);
+      await pass(10);
+      live(...secondTurn);
+      await pass(10);
+      st().truncateCode("s", 4);
+      await pass(10);
+      live(...thirdTurn);
+    });
+    assert(writes <= 8, `${writes} writes`);
+  }, both(oldTexts, newTexts, thirdTexts));
+  await check("5.1 a rewind is the last thing before slow writes answer", async () => {
+    const writes = await slowLink(28, async (pass) => {
+      await open();
+      live(...turn);
+      await pass(10);
+      live(...secondTurn);
+      await pass(25);
+      st().truncateCode("s", 4);
+    });
+    assert(writes <= 6, `${writes} writes`);
+  }, both(oldTexts, newTexts));
+
   await check("4.1 another session does not wait", async () => {
     await open();
     readTranscript = (id) => (id === "s" ? new Promise(() => {}) : JSON.stringify({ entries: [], toolCalls: {} }));

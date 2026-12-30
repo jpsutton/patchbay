@@ -434,8 +434,8 @@ async function writeTranscript(id: string, json: string) {
   void answer.then(() => {
     late.count--;
     if (hung.get(id) !== late) return;
-    // It may have landed on top of newer ones: then the newest goes again.
-    if (late.json) enqueueSave(id, null);
+    // It may have landed on top of newer ones: then the newest goes again, unless this was its text.
+    if (late.json && late.json !== json) enqueueSave(id, null);
     else if (!late.count) hung.delete(id);
   });
 }
