@@ -441,6 +441,13 @@ CREATE TABLE held_messages (
 );
 CREATE INDEX held_messages_target ON held_messages(target_session_id, state, held_at);
 "#,
+    // Scan stale revisions and list sessions without reading transcript pages.
+    // Add any new column selected by LIST_CODE_SESSIONS to code_sessions_list too.
+    r#"
+CREATE INDEX code_sessions_search_rev ON code_sessions(id, transcript_rev) WHERE transcript_json IS NOT NULL;
+CREATE INDEX code_sessions_list ON code_sessions(updated_at DESC, id, cwd, acp_session_id, title, model_ref, created_at, pinned,
+    activity, agent, agent_model, host_node, epoch, permission_mode, archived_at, title_manual, created_by, role_id);
+"#,
 ];
 
 /// The database version just before the migration containing `sql`.
@@ -1935,13 +1942,13 @@ impl Db {
 
     // ---- code sessions ----
 
+    const LIST_CODE_SESSIONS: &'static str = "SELECT id, cwd, acp_session_id, title, model_ref, created_at, updated_at, pinned, activity,
+                    agent, agent_model, host_node, epoch, permission_mode, archived_at, title_manual, created_by, role_id
+             FROM code_sessions ORDER BY updated_at DESC";
+
     pub fn list_code_sessions(&self) -> Result<Vec<CodeSession>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, cwd, acp_session_id, title, model_ref, created_at, updated_at, pinned, activity,
-                    agent, agent_model, host_node, epoch, permission_mode, archived_at, title_manual, created_by, role_id
-             FROM code_sessions ORDER BY updated_at DESC",
-        )?;
+        let mut stmt = conn.prepare(Self::LIST_CODE_SESSIONS)?;
         let rows = stmt.query_map([], map_code_session)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -3193,6 +3200,99 @@ mod tests {
     fn temp_db() -> (Db, crate::test_support::TestDir) {
         let dir = crate::test_support::TestDir::new("pb", "db");
         (Db::open(&dir.join("db.sqlite")).unwrap(), dir)
+    }
+
+    fn reset_cache_misses(db: &Db) -> i32 {
+        let conn = db.conn();
+        let mut misses = 0;
+        let mut highwater = 0;
+        // The connection stays open and locked for the duration of the call.
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_db_status(
+                conn.handle(),
+                rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS,
+                &mut misses,
+                &mut highwater,
+                1,
+            )
+        };
+        assert_eq!(rc, rusqlite::ffi::SQLITE_OK);
+        misses
+    }
+
+    #[test]
+    fn the_stale_check_and_the_session_list_do_not_read_transcripts() {
+        let (db, dir) = temp_db();
+        db.with_conn(|conn| {
+            // Revisions 0 and 1 store no payload bytes and may hide overflow reads.
+            conn.execute_batch(
+                "WITH RECURSIVE sessions(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM sessions WHERE n < 20)
+                 INSERT INTO code_sessions (id, cwd, title, created_at, updated_at, transcript_json, activity, agent, transcript_rev)
+                 SELECT 'session-' || n, '/work', 'Session', n, n,
+                        char(34) || hex(zeroblob(524288)) || char(34), 'idle', 'claude-code', 2 FROM sessions;
+                 INSERT INTO code_search_index (session_id, rev) SELECT id, transcript_rev FROM code_sessions;",
+            )
+            .unwrap();
+        });
+        drop(db);
+
+        // Reopen for each measurement so an earlier query cannot warm the SQLite page cache.
+        let measure = |query: fn(&Db)| {
+            let db = Db::open(&dir.join("db.sqlite")).unwrap();
+            reset_cache_misses(&db);
+            query(&db);
+            reset_cache_misses(&db)
+        };
+        let count = measure(|db| assert_eq!(Db::stale_count(&db.conn()).unwrap(), 0));
+        let stale = measure(|db| assert!(db.stale_code_search(1).unwrap().is_empty()));
+        let list = measure(|db| assert_eq!(db.list_code_sessions().unwrap().len(), 20));
+        assert!(
+            [count, stale, list].into_iter().all(|misses| misses < 200),
+            "expected fewer than 200 page reads each: stale_count={count}, stale_code_search={stale}, list_code_sessions={list}"
+        );
+    }
+
+    #[test]
+    fn the_session_list_is_answered_from_its_index() {
+        let (db, _dir) = temp_db();
+        let conn = db.conn();
+        let plan = |sql: &str| {
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("\n")
+        };
+        let list = plan(Db::LIST_CODE_SESSIONS);
+        let stale = plan(&format!("SELECT count(*) {}", Db::STALE));
+        assert!(
+            list.contains("USING COVERING INDEX code_sessions_list") && stale.contains("code_sessions_search_rev"),
+            "expected session indexes in query plans:\nlist:\n{list}\nstale:\n{stale}"
+        );
+    }
+
+    #[test]
+    fn session_scans_preserve_staleness_and_newest_first_order() {
+        let (db, _dir) = temp_db();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO code_sessions (id, cwd, title, created_at, updated_at, transcript_json, transcript_rev) VALUES
+                 ('current', '/work', 'Current', 0, 3, '[]', 2),
+                 ('never-indexed', '/work', 'Never indexed', 0, 1, '[]', 2),
+                 ('no-transcript', '/work', 'No transcript', 0, 4, NULL, 0),
+                 ('stale', '/work', 'Stale', 0, 2, '[]', 3);
+                 INSERT INTO code_search_index (session_id, rev) VALUES ('stale', 2), ('current', 2);",
+            )
+            .unwrap();
+        });
+        assert_eq!(Db::stale_count(&db.conn()).unwrap(), 2);
+        let ids = |limit| db.stale_code_search(limit).unwrap().into_iter().map(|s| s.id).collect::<Vec<_>>();
+        assert_eq!(ids(1), ["stale"]);
+        assert_eq!(ids(4), ["stale", "never-indexed"]);
+        let listed: Vec<_> = db.list_code_sessions().unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(listed, ["no-transcript", "current", "stale", "never-indexed"]);
     }
 
     /// pb-20261230-02: a role title is pinned over an automatic title, never over one a person typed.

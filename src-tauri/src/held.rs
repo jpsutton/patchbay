@@ -557,7 +557,8 @@ mod tests {
             db.create_code_session("/tmp", None, "codex", "default").unwrap();
             db.with_conn(|c| {
                 let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-                c.execute_batch("DROP TABLE held_messages").unwrap();
+                // The later index migration runs again after the version is wound back.
+                c.execute_batch("DROP TABLE held_messages; DROP INDEX code_sessions_search_rev; DROP INDEX code_sessions_list;").unwrap();
                 c.pragma_update(None, "user_version", crate::db::migration_index("CREATE TABLE held_messages") as i64).unwrap();
                 assert!(version > crate::db::migration_index("CREATE TABLE held_messages") as i64);
             });
