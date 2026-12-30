@@ -253,6 +253,294 @@ try {
     assert.equal(view().placeholder, false);
     assert.equal(saves, 1);
   }, { empty: true });
+  // pb-20261227-03 review and pb-20261227-11: attaching, partial replays, `earlier`, reads that
+  // fail or are still going. `want.view` and `want.saved` list every message, oldest first.
+  const starting = { type: "status", state: "starting", message: null };
+  const readyStatus = { type: "status", state: "ready", message: null };
+  const replayOf = (...said) => said.map((text, i) => update(i % 2 ? "agent_message_chunk" : "user_message_chunk", text));
+  const thirdTurn = [user("third question"), chunk("third answer"), done];
+  const thirdTexts = ["third question", "third answer"];
+  const earlier = [{ kind: "user", text: "earlier question" }, { kind: "agent", text: "earlier answer" }];
+  const earlierTexts = texts(earlier);
+  const withEarlier = { entries: old, toolCalls: {}, earlier: { entries: earlier, toolCalls: {} } };
+  const running = (events, more = {}) => { attachAnswer = { running: true, busy: false, events, ...more }; };
+  const inView = () => texts([...(view().earlier?.entries ?? []), ...(view().history?.entries ?? []), ...view().entries]);
+  const inStore = () => {
+    const saved = JSON.parse(stored);
+    return texts([...(saved.earlier?.entries ?? []), ...saved.entries]);
+  };
+  async function check(name, steps, want, seed = { entries: old, toolCalls: {} }) {
+    cases++;
+    stored = seed && JSON.stringify(seed);
+    const initial = stored;
+    readTranscript = () => stored;
+    saves = 0;
+    reset();
+    attachAnswer = { running: false, busy: false, events: [] };
+    try {
+      await steps();
+      await settle();
+      if (want.view) assert.deepEqual(inView(), want.view, "turns in the view");
+      if (want.saved) assert.deepEqual(inStore(), want.saved, "turns in storage");
+      if (want.unchanged) assert.equal(stored, initial, "the stored chat is left alone");
+      console.log(`PASS ${name}`);
+    } catch (error) {
+      failed.push(name);
+      console.error(`FAIL ${name}: ${error.message}`);
+    }
+  }
+  const both = (...turns) => ({ view: turns.flat(), saved: turns.flat() });
+  const point = (n) => ({ s: "test-stream", n });
+  /** A turn whose end carries the point `n`. */
+  const turnAt = (events, n) => st().applyCodeEvents("s", events, events.map((e) => (e === done ? point(n) : undefined)));
+
+  // 1. H1: the answer's leading ready belongs after the restart it stands before.
+  for (const [how, answer] of [
+    ["", [ready(true), restarting, starting, ...replay, readyStatus]],
+    [" (no status events)", [ready(true), restarting, ...replay, { ...turn[0], replay: true }, ...turn.slice(1)]],
+  ]) {
+    await check(`attach after a replayed restart, then a new session${how}`, async () => {
+      running(answer);
+      await open();
+      if (!how) live(...turn);
+      live(...secondTurn);
+      await settle();
+      assert.deepEqual(inView(), [...oldTexts, ...newTexts, ...secondTexts]);
+      assert.deepEqual(inStore(), [...oldTexts, ...newTexts, ...secondTexts]);
+      live(restarting, starting, ready(false), readyStatus, ...thirdTurn);
+    }, both(oldTexts, newTexts, secondTexts, thirdTexts));
+  }
+  await check("attach: an unsaved turn before the restart is kept", async () => {
+    running([ready(false), ...turn.slice(0, 2), restarting, starting, readyStatus]);
+    await open();
+    live(...secondTurn);
+  }, both(oldTexts, newTexts, secondTexts));
+  await check("attach while the agent starts, after an unsaved turn", async () => {
+    running([...turn.slice(0, 2), restarting, starting]);
+    await open();
+    live(ready(true), readyStatus, ...secondTurn);
+  }, both(oldTexts, newTexts, secondTexts));
+  for (const loaded of [true, false]) {
+    await check(`attach after two restarts with a turn between them, loaded=${loaded}`, async () => {
+      running([ready(loaded), restarting, starting, readyStatus, ...turn, restarting, starting, readyStatus]);
+      await open();
+      live(...secondTurn);
+    }, both(oldTexts, newTexts, secondTexts));
+  }
+
+  const commands = { type: "update", update: { sessionUpdate: "available_commands_update", availableCommands: [] } };
+  await check("attach after a new session's turn and a restart that replayed only that turn", async () => {
+    running([ready(true), restarting, starting, commands, readyStatus, ...turn, restarting, starting, ...replayOf(...newTexts), commands, readyStatus]);
+    await open();
+    live(...secondTurn);
+  }, both(oldTexts, newTexts, secondTexts));
+  await check("attach just after a second restart began", async () => {
+    running([ready(true), restarting, starting, readyStatus, ...turn, restarting]);
+    await open();
+    live(starting, ready(true), readyStatus, ...secondTurn);
+  }, both(oldTexts, newTexts, secondTexts));
+
+  // 2. M1: opened mid-turn, resumed without a replay.
+  await check("attach during a turn after a restart without a replay", async () => {
+    running([ready(true), restarting, starting, readyStatus, { ...turn[0], replay: true }], { busy: true });
+    await open();
+    live(...turn.slice(1), ...secondTurn);
+  }, both(oldTexts, newTexts, secondTexts));
+
+  // 3. M2: part of a replay, then a new session.
+  for (const how of ["opened", "unopened", "attached"]) {
+    await check(`partial replay, then a new session, ${how}`, async () => {
+      const events = [restarting, starting, replay[0], notice];
+      if (how === "opened") await open();
+      if (how === "attached") {
+        running([ready(false), ...events, readyStatus]);
+        await open();
+      } else live(...events, ready(false), readyStatus);
+      live(...turn);
+      await settle();
+      assert(view().entries.some(({ text }) => text === notice.message), "the notice stays");
+    }, both(oldTexts, newTexts));
+  }
+
+  // 4. A saved chat that has `earlier`.
+  for (const how of ["opened", "unopened", "Start on an unopened session"]) {
+    for (const replays of [true, false]) {
+      for (const loaded of replays ? [true] : [true, false]) {
+        await check(`chat with earlier turns, ${how}, ${replays ? "replay" : `no replay, loaded=${loaded}`}`, async () => {
+          if (how === "opened") await open();
+          if (how.startsWith("Start")) await start();
+          live(restarting, starting, ...(replays ? replay : []), ready(loaded), readyStatus, ...turn);
+        }, both(earlierTexts, oldTexts, newTexts), withEarlier);
+      }
+    }
+  }
+  await check("replay in an unopened window is not saved while the earlier turns can't be read", async () => {
+    readTranscript = () => Promise.reject(new Error("read failed"));
+    live(restarting, starting, ...replay, ready(true), readyStatus, ...turn);
+  }, { unchanged: true }, withEarlier);
+
+  // 4a. The replay of an answer, whole, still going, or cut off at its start.
+  await check("attach while the agent starts, before its replay", async () => {
+    running([restarting, starting]);
+    await open();
+    live(...replay, ready(true), readyStatus, ...turn);
+  }, both(oldTexts, newTexts));
+  await check("attach in the middle of a replay", async () => {
+    running([restarting, starting, replay[0]]);
+    await open();
+    live(replay[1], ready(true), readyStatus, ...turn);
+  }, both(oldTexts, newTexts));
+  for (const lead of [true, false]) {
+    await check(`attach with only the end of a replay, ${lead ? "ready" : "still starting"}`, async () => {
+      running([...(lead ? [ready(true)] : []), replay[1], ...(lead ? [readyStatus] : [])], { partial: true });
+      await open();
+      if (!lead) live(ready(true), readyStatus);
+      live(...turn);
+    }, { view: [...oldTexts, ...newTexts], unchanged: true });
+  }
+  await check("window that starts listening in the middle of a replay", async () => {
+    live(replay[1], ready(true), readyStatus, ...turn);
+  }, both(oldTexts, newTexts));
+
+  // 4b. The saved chat could not be read when the session was opened.
+  for (const again of [true, false]) {
+    for (const loaded of [true, false]) {
+      await check(`failed read on opening a stopped session, ${again ? "then read" : "never read"}, loaded=${loaded}`, async () => {
+        readTranscript = () => Promise.reject(new Error("read failed"));
+        await open();
+        if (again) readTranscript = () => stored;
+        live(restarting, starting, ready(loaded), readyStatus, ...turn);
+      }, again ? both(oldTexts, newTexts) : { view: newTexts, unchanged: true });
+    }
+  }
+  await check("failed read on opening a running session", async () => {
+    readTranscript = () => Promise.reject(new Error("read failed"));
+    running([ready(true)]);
+    await open();
+    live(...turn);
+  }, { unchanged: true });
+  await check("host offline on opening, then live turns", async () => {
+    attachAnswer = { running: false, busy: false, events: [], offline: true };
+    await open();
+    live(...turn);
+  }, { view: [...oldTexts, ...newTexts], unchanged: true });
+
+  // 4c. A view known to be incomplete stays so over a restart, until a replay.
+  for (const button of [false, true]) {
+    await check(`partial view, ${button ? "Restart button" : "restart"}, no replay`, async () => {
+      running([ready(true)], { partial: true });
+      await open();
+      if (button) await start();
+      live(restarting, starting, ready(true), readyStatus, ...turn);
+    }, { view: [...oldTexts, ...newTexts], unchanged: true });
+    await check(`newest page only, ${button ? "Restart button" : "restart"}, no replay`, async () => {
+      running([ready(true)], { history: { updates: replay, start: 5, end: 9, promptsBefore: 3 } });
+      await open();
+      if (button) await start();
+      live(restarting, starting, ready(false), readyStatus, ...turn);
+    }, { unchanged: true });
+  }
+  await check("partial view, then a whole replay", async () => {
+    running([ready(true)], { partial: true });
+    await open();
+    live(restarting, starting, ...replay, ready(true), readyStatus, ...turn);
+  }, both(oldTexts, newTexts));
+  await check("newest page only stays unsaved at ready", async () => {
+    running([ready(true)], { history: { updates: replay, start: 5, end: 9, promptsBefore: 3 } });
+    await open();
+    live(...turn);
+  }, { unchanged: true });
+
+  // 4d. What comes between the restart and the new agent's start is no replay.
+  for (const loaded of [true, false]) {
+    await check(`late output of the old agent, loaded=${loaded}`, async () => {
+      await open();
+      live(restarting, chunk("late words"), starting, ready(loaded), readyStatus, ...turn);
+    }, both(oldTexts, ["late words"], newTexts));
+    await check(`message typed while the agent starts, loaded=${loaded}`, async () => {
+      await open();
+      live(restarting, starting);
+      type();
+      live(ready(loaded), readyStatus, ...turn);
+    }, both(oldTexts, newTexts));
+    await check(`the old agent's turn ends after the restart, loaded=${loaded}`, async () => {
+      await open();
+      live(...turn.slice(0, 2), restarting, { type: "promptDone", stopReason: "cancelled" });
+      await settle();
+      assert.equal(saves, 0, "nothing is saved while the turns wait");
+      live(starting, ready(loaded), readyStatus, ...secondTurn);
+    }, both(oldTexts, newTexts, secondTexts));
+  }
+  await check("late output of the old agent, then a replay", async () => {
+    await open();
+    live(restarting, chunk("late words"), starting, ...replay, ready(true), readyStatus, ...turn);
+  }, both(oldTexts, newTexts));
+
+  // 4e. Turns that end while the saved chat is being read.
+  for (const button of [false, true]) {
+    for (const whole of [false, true]) {
+      for (const loaded of [true, false]) {
+        await check(`${button ? "Restart button" : "restart"} during a read, after a turn ended, ${whole ? "with" : "without"} a replay, loaded=${loaded}`, async () => {
+          readTranscript = () => new Promise(() => {});
+          live(restarting, starting, ...(whole ? replay : []), ready(true), readyStatus, ...turn);
+          await settle();
+          readTranscript = () => stored;
+          if (button) await start();
+          live(restarting, starting, ready(loaded), readyStatus, ...secondTurn);
+        }, both(earlierTexts, oldTexts, newTexts, secondTexts), withEarlier);
+      }
+    }
+  }
+  await check("restart after a failed read keeps the turn that ended", async () => {
+    readTranscript = () => Promise.reject(new Error("read failed"));
+    live(restarting, starting, ready(true), readyStatus, ...turn);
+    await settle();
+    readTranscript = () => stored;
+    live(restarting, starting, ready(true), readyStatus, ...secondTurn);
+  }, both(oldTexts, newTexts, secondTexts));
+  await check("replay, restart during the read with no turn ended, no replay", async () => {
+    readTranscript = () => new Promise(() => {});
+    live(restarting, starting, ...replay, ready(true), readyStatus);
+    readTranscript = () => stored;
+    live(restarting, starting, ready(true), readyStatus, ...turn);
+  }, both(oldTexts, newTexts));
+  for (const [loaded, second] of [[true, false], [false, false], [true, true], [false, true]]) {
+    await check(`another window saved the turn before the read, loaded=${loaded}${second ? ", and one more ended" : ""}`, async () => {
+      const load = Promise.withResolvers();
+      readTranscript = () => load.promise;
+      live(restarting, starting, ready(loaded), readyStatus);
+      turnAt(turn, 10);
+      if (second) turnAt(secondTurn, 20);
+      const theirs = [...old, { kind: "user", text: newTexts[0] }, { kind: "agent", text: newTexts[1] }];
+      stored = JSON.stringify(loaded
+        ? { entries: theirs, toolCalls: {}, through: point(10) }
+        : { entries: theirs.slice(2), toolCalls: {}, earlier: { entries: old, toolCalls: {} }, through: point(10) });
+      load.resolve(stored);
+      await settle();
+      if (!second) assert.equal(saves, 0, "nothing new to save");
+      if (!second) turnAt(secondTurn, 20);
+    }, both(oldTexts, newTexts, secondTexts));
+  }
+  await check("a restored chat has no background command still running", async () => {
+    live(restarting, starting, ready(true), readyStatus);
+    await settle();
+    assert.equal(view().toolCalls.t1.background, false);
+  }, {}, { entries: [...old, { kind: "tool", id: "t1" }], toolCalls: { t1: { toolCallId: "t1", title: "sleep", status: "completed", background: true } } });
+
+  // 5. L4 and L5.
+  await check("no empty earlier part after the first message", async () => {
+    await open();
+    type();
+    live(restarting, starting, ready(false), readyStatus, ...turn);
+    assert.equal(view().earlier, null);
+  }, both(newTexts), null);
+  await check("a typed message stays after a second failed start", async () => {
+    await open();
+    await start();
+    live(restarting, starting, ...failedStart);
+    type();
+    live(restarting, starting, ...failedStart);
+  }, { view: [...oldTexts, "new question"], unchanged: true });
 } finally {
   await server.close();
 }
