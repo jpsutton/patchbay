@@ -291,10 +291,11 @@ pub async fn compact(
     let request = request(session, mc, messages).await;
     let mut timer = ReqTimer::start();
     let mut result = mc.complete(&request, cancel, |ev| timer.event(&ev)).await;
-    if matches!(&result, Err(e) if e.is_context_overflow() || e.is_request_too_large()) {
+    if matches!(&result, Err(e) if e.is_context_overflow() || e.is_request_too_large() || (e.status == Some(400) && !e.cancelled)) {
         session.store.append(&Entry::Req(timer.finish(&mc.client.config, Some("compact"), &result)));
-        // The cache-friendly request did not fit: retry once with a trimmed history, which
-        // cannot share the cached prefix but is small enough to summarize near the limit.
+        // The cache-friendly request did not fit, or was refused (a bad image, say): retry once
+        // with a trimmed history without images, which cannot share the cached prefix but is small
+        // enough to summarize near the limit.
         let request = trimmed_request(mc, &history, ask);
         timer = ReqTimer::start();
         result = mc.complete(&request, cancel, |ev| timer.event(&ev)).await;
