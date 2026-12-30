@@ -55,6 +55,7 @@ import { chunkChars, phaseOf, type Phase } from "./workingStatus";
 import { mergeToolCall } from "./mergeToolCall";
 import { trackStall } from "./stall";
 import { adoptEarlier } from "./earlierHistory";
+import { mergeChat } from "./mergeChat";
 import { slimTranscript } from "./transcriptSlim";
 import { appendText } from "./streamText";
 import { readSteers } from "./readSteers";
@@ -129,8 +130,8 @@ export interface CodeState {
   status: "idle" | "starting" | "ready" | "exited";
   busy: boolean;
   /**
-   * This window's view is known to miss events of a session hosted elsewhere, while a saved
-   * transcript exists: saving the view would replace a fuller one, so it doesn't.
+   * This window's view may lack turns the saved transcript has: a save merges the two (see
+   * `saveMerged`) instead of replacing the saved one.
    */
   partial: boolean;
   /** The turns came from the session file on the host, so a loading agent's replay of it is skipped. */
@@ -336,31 +337,59 @@ const gapped = new Set<string>();
 /** The point of the event the reducer is applying now, while `applyCodeEvents` runs. */
 let stepPoint: EventPoint | undefined;
 
-/** The read of the saved transcript a placeholder waits for, and what happened in it meanwhile. */
-interface Restoring {
-  /** The view when its last turn ended, not saved yet. */
-  finished?: CodeState;
-  /** How many entries (waiting ones first) the view had when each turn ended, and that turn's point. */
-  turns: { at: number; point?: EventPoint }[];
-  /** The agent replayed the conversation: only `earlier` is missing. */
-  whole: boolean;
-  /** `loaded` of the `sessionReady` that began the read; unset while a restart waits for one. */
-  loaded?: boolean;
-}
+/**
+ * Pending startup reads, the last turn finished while each is in flight, and the point at which the
+ * turn of each prompt ended.
+ */
+interface Restoring { finished?: CodeState; stepPoint?: EventPoint; ended: Map<string, EventPoint> }
 const restoring = new Map<string, Restoring>();
-/** Sessions seen restarting whose agent is not ready yet: a replay since then was seen from its start. */
-const restarted = new Set<string>();
+/** Sessions whose host has a transcript saved up to this point, which had not reached this window yet. */
+const behind = new Map<string, EventPoint>();
+/** Whether a transcript that goes up to `through` has the event at `point`. */
+const covers = (through: EventPoint | null | undefined, point: EventPoint | undefined) =>
+  !!through && !!point && through.s === point.s && through.n >= point.n;
 
 /** Persist what the transcript shows, so the session renders before the agent replays it. */
-function saveTranscript(id: string, s: CodeState, reach: { stepPoint?: EventPoint } = { stepPoint }) {
+function saveTranscript(id: string, s: CodeState, reach: { stepPoint?: EventPoint } = { stepPoint }, rewound = false) {
   const { stepPoint } = reach;
   // A view with a gap in it (events missed, the catch-up not in yet) is not saved: it would replace the
   // last whole transcript, and its reach, with one that lacks those events. Nor is one whose earlier turns
   // still wait in `history`.
-  if (s.entries.length === 0 || s.partial || s.placeholder || s.windowed || s.history || gapped.has(id)) return;
+  if (s.placeholder || s.windowed || s.history || gapped.has(id)) return;
+  if (s.partial) return saveMerged(id, s, s.entries, stepPoint);
+  if (s.entries.length === 0 && !rewound) return;
   const { json, tooBig } = slimTranscript(s.entries, s.toolCalls, s.earlier ?? undefined, undefined, stepPoint);
   if (tooBig) return saveFailed(id, "transcript still over the size limit after dropping every payload");
   writeTranscript(id, json);
+}
+
+/**
+ * Save a view that may lack turns the saved transcript has: the two become one, in storage and on
+ * screen. `kept`: the view's entries that stay when the user rewound it.
+ */
+function saveMerged(id: string, view: CodeState, kept: Entry[], stepPoint?: EventPoint) {
+  const isUser = (x: Entry) => x.kind === "user";
+  const removed = view.entries.slice(kept.length).filter(isUser).length;
+  void loadTranscript(id).then((saved) => {
+    const host = behind.get(id);
+    // Not merged with the newest saved copy, a save would write over it.
+    if (saved.failed || (host && !covers(saved.through, host))) return;
+    // Only the newest page is shown, and nothing was saved: nothing to remove.
+    if (view.windowed && !saved.history) return;
+    behind.delete(id);
+    const all = mergeChat({ ...(saved.history ?? noTurns), earlier: saved.earlier }, view);
+    const users = all.entries.flatMap((x, i) => (isUser(x) ? [i] : []));
+    const entries = removed ? all.entries.slice(0, users.at(-removed)) : all.entries;
+    const next: CodeState = { ...view, entries, toolCalls: all.toolCalls, earlier: all.earlier ?? null, partial: false, windowed: false };
+    saveTranscript(id, next, { stepPoint }, removed > 0);
+    const cur = useStore.getState().code[id];
+    // Whole from here on, unless something came meanwhile: then the next save merges again.
+    if (cur?.partial && cur.entries === kept) {
+      useStore.setState((st) => ({
+        code: { ...st.code, [id]: { ...cur, entries, toolCalls: { ...next.toolCalls, ...cur.toolCalls }, earlier: next.earlier, partial: false } },
+      }));
+    }
+  });
 }
 
 /** Saves per session, one after another: two writes in flight could land out of order and leave the older view. */
@@ -833,104 +862,93 @@ const isReplayed = (x: Entry) =>
   (x.kind === "user" && !x.promptId) || x.kind === "agent" || x.kind === "image" || x.kind === "thought" ||
   x.kind === "tool" || x.kind === "harness" || x.kind === "cancelled";
 
-function joinParts(a: TranscriptPart | null, b: TranscriptPart | null): TranscriptPart | null {
-  if (!a?.entries.length) return b?.entries.length ? b : null;
-  return b?.entries.length ? { entries: [...a.entries, ...b.entries], toolCalls: { ...a.toolCalls, ...b.toolCalls } } : a;
-}
+const noTurns: TranscriptPart = { entries: [], toolCalls: {} };
+/** `part` without anything else it has, or null when no entries are in it. */
+const orNull = ({ entries, toolCalls }: TranscriptPart): TranscriptPart | null => (entries.length ? { entries, toolCalls } : null);
+/** One agent's turns from two places as one (see `mergeChat`). */
+const mergeParts = (saved: TranscriptPart | null, shown: TranscriptPart | null): TranscriptPart | null =>
+  orNull(mergeChat(saved ?? noTurns, (shown && orNull(shown)) ?? noTurns));
 
 /** What a new start of the agent keeps of the view: its turns wait for the agent to be ready. */
 function setAside(id: string, s: CodeState): Pick<CodeState, "placeholder" | "partial" | "windowed" | "history" | "earlier"> {
-  const read = restoring.get(id);
   restoring.delete(id);
-  restarted.add(id);
-  const part = (entries: Entry[], from: CodeState) => ({ entries, toolCalls: endBackground(from.toolCalls) });
-  let history: TranscriptPart | null;
-  if (s.placeholder) {
-    // Turns that ended before the saved transcript was read go on waiting for it (unless the view
-    // was reset meanwhile and no longer has them).
-    const has = !!read && (s.history?.entries.length ?? 0) + s.entries.length >= (read.turns.at(-1)?.at ?? 0);
-    history = joinParts(s.history, has && read.finished ? part(read.finished.entries, read.finished) : null);
-    if (has && history) restoring.set(id, { turns: read.turns, whole: read.whole });
-  } else {
-    // Turns still waiting mean the last start never got ready: on screen is only that start's, and
-    // what the user typed since.
-    history = joinParts(s.history, part(s.history ? s.entries.filter((x) => x.kind === "user" && x.promptId) : s.entries, s));
-  }
+  let { entries } = s;
+  // Turns still waiting: the last start never got ready, or the saved ones are not read yet. What
+  // came since may be a replay of them, new turns, or both. Notes about that start are over.
+  if (s.history || s.placeholder) entries = entries.filter((x) => x.kind !== "info" && x.kind !== "error");
+  const history = mergeParts(s.history, { entries, toolCalls: endBackground(s.toolCalls) });
   return { placeholder: s.placeholder, partial: s.partial, windowed: s.windowed, history, earlier: s.earlier };
 }
 
 /** Read the saved transcript into a placeholder whose agent is ready, and save the turn that ended meanwhile. */
-function restoreSaved(id: string, loaded: boolean, whole: boolean) {
-  const read: Restoring = { turns: [], ...restoring.get(id), loaded, whole };
+function restoreSaved(id: string, loaded: boolean) {
+  const read: Restoring = { ended: new Map() };
   restoring.set(id, read);
   loadTranscript(id).then((saved) => {
-    // After a failed read the entry stays: the next start takes the turns that ended along.
-    if (restoring.get(id) !== read || saved.failed) return;
+    if (restoring.get(id) !== read) return;
     restoring.delete(id);
     const cur = useStore.getState().code[id];
-    if (!cur?.placeholder) return;
-    // Another window may have saved some of these turns already.
-    const { through } = saved;
-    const known = read.whole || !through ? undefined
-      : read.turns.findLast(({ point }) => point && point.s === through.s && point.n <= through.n);
-    const skip = known?.at ?? 0;
-    const restore = (view: CodeState) => {
-      const held = view.history?.entries.length ?? 0;
-      const waiting = view.history && { ...view.history, entries: view.history.entries.slice(skip) };
-      const stored = read.whole || !saved.history ? null
-        : { ...saved.history, toolCalls: endBackground(saved.history.toolCalls) };
-      return restoreWaiting(
-        { ...view, placeholder: false, entries: view.entries.slice(Math.max(0, skip - held)) },
-        joinParts(stored, waiting),
-        adoptEarlier(view.earlier, saved.earlier),
-        // A turn of this agent is in the saved copy, so that copy is this agent's conversation.
-        loaded || skip > held,
-      );
+    if (saved.failed || !cur?.placeholder) return;
+    const restore = (view: CodeState): CodeState => {
+      const earlier = adoptEarlier(view.earlier, saved.earlier);
+      // The session file's page is the conversation: only what other agents said is missing.
+      if (view.fileHistory) return { ...view, placeholder: false, earlier };
+      const past = saved.history && { ...saved.history, toolCalls: endBackground(saved.history.toolCalls) };
+      // Another window may have saved turns of this start already: then that copy is this agent's.
+      // Such a turn is told by its text, as a replayed one is, in case the copy has no prompt ids.
+      let ours = loaded;
+      const entries = view.entries.map((x) => {
+        if (x.kind !== "user" || !x.promptId || !covers(saved.through, read.ended.get(x.promptId))) return x;
+        ours = true;
+        return { ...x, promptId: undefined };
+      });
+      return restoreWaiting({ ...view, entries, placeholder: false }, mergeParts(past, view.history), earlier, ours);
     };
     useStore.setState((st) => ({ code: { ...st.code, [id]: restore(cur) } }));
-    const last = read.turns.at(-1);
-    if (read.finished && last !== known) saveTranscript(id, restore(read.finished), { stepPoint: last?.point });
+    if (read.finished && !covers(saved.through, read.stepPoint)) saveTranscript(id, restore(read.finished), read);
   });
 }
 
 /**
  * The events of an attach answer in the order they happened. The host puts the agent's current
- * `sessionReady` first and leaves out the ones in the tail, so after a restart it stands before
- * turns, and a replay, that came before it. `fold`: a restart follows, so the saved turns are the
- * conversation up to it.
+ * state first and leaves out its `sessionReady` from the tail, so after a restart that stands
+ * before turns, and a replay, that came before it. `current`: the saved transcript was written
+ * during the run these events begin in.
  */
-function inOrder(events: CodeEvent[]): { events: CodeEvent[]; fold: boolean } {
+function inOrder(events: CodeEvent[], current: boolean): CodeEvent[] {
   let lead = events.find((e) => e.type === "sessionReady");
-  const out = events.filter((e) => e !== lead);
-  if (out.some((e) => e.type === "sessionReady")) return { events, fold: false };
+  let out = events.filter((e) => e !== lead);
+  if (out.some((e) => e.type === "sessionReady")) return events;
   const starts = out.flatMap((e, i) => (e.type === "restarting" ? [i] : []));
-  const fold = starts.length > 0;
-  if (!fold) starts.push(0);
+  const restarts = starts.length > 0;
+  // What is open now, which the host puts before the tail too: a restart in it would clear that.
+  const isOpen = (e: CodeEvent) => ["permission", "question", "usage", "authRequired"].includes(e.type) && !("_pt" in e);
+  const open = restarts ? out.slice(0, out.findIndex((e) => !isOpen(e))) : [];
+  out = out.slice(open.length);
+  if (restarts) starts.forEach((_, k) => (starts[k] -= open.length));
+  else starts.push(0);
   // From the last start back, so the indexes before it stay right.
   for (let k = starts.length - 1, end = out.length; k >= 0; end = starts[k--]) {
     const run = out.slice(starts[k], end);
     let at = run.findIndex((e) => e.type === "status" && e.state === "ready");
-    if (at < 0 && fold) at = run.findIndex((e) => e.type === "userPrompt");
+    if (at < 0 && restarts) at = run.findIndex((e) => e.type === "userPrompt");
     if (at < 0 && lead && run.some((e) => e.type === "status" && e.state === "starting")) at = run.length;
-    if (at < 0 || (!lead && !fold)) continue;
-    // The host has only the newest ready. For an earlier start, a replay without a notice means the
-    // session was loaded.
-    const before = run.slice(0, at);
-    const loaded = !before.some((e) => e.type === "notice") &&
-      before.some((e) => e.type === "update" && /_chunk$|^tool_call/.test(e.update.sessionUpdate));
-    out.splice(starts[k] + at, 0, lead ?? ({ type: "sessionReady", loaded } as CodeEvent));
+    if (at < 0 || (!lead && !restarts)) continue;
+    // The host has only the newest ready. For an earlier start the turns stay in one conversation.
+    out.splice(starts[k] + at, 0, lead ?? ({ type: "sessionReady", loaded: true } as CodeEvent));
     lead = undefined;
   }
   // No sign of the agent it belongs to: that one was ready before all of this.
-  return lead ? { events: [lead, ...out], fold: false } : { events: out, fold };
+  if (lead) out = [current ? { ...lead, loaded: true } : lead, ...out];
+  return [...out, ...open];
 }
 
 /** Keep waiting turns before any startup messages, in or out of the new agent's context. */
 function restoreWaiting(s: CodeState, history: TranscriptPart | null, earlier: TranscriptPart | null, loaded: boolean): CodeState {
   if (!history) return { ...s, history: null, earlier };
   if (loaded) return {
-    ...s, history: null, earlier,
-    entries: [...history.entries, ...s.entries], toolCalls: { ...history.toolCalls, ...s.toolCalls },
+    // What the agent replayed is among the entries: it may hold less than the turns that waited.
+    ...s, history: null, earlier, ...mergeParts(history, s),
   };
   return {
     ...s, history: null,
@@ -964,12 +982,15 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
       // The new agent has said nothing yet: what came since the restart is the old one's, not a replay.
       if (e.state === "starting" && s.status !== "starting" && s.entries.some(isReplayed)) {
         const isNote = (x: Entry) => !isReplayed(x) && x.kind !== "user";
+        const late = s.entries.filter((x) => !isNote(x));
         next = {
           ...next,
           entries: s.entries.filter(isNote),
           toolCalls: {},
-          history: s.placeholder ? s.history
-            : joinParts(s.history, { entries: s.entries.filter((x) => !isNote(x)), toolCalls: endBackground(s.toolCalls) }),
+          history: {
+            entries: [...(s.history?.entries ?? []), ...late],
+            toolCalls: { ...s.history?.toolCalls, ...endBackground(s.toolCalls) },
+          },
         };
       }
       break;
@@ -979,19 +1000,25 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
       next = { ...emptyCode(), ...setAside(id, s), configRev: s.configRev, catalogRev: s.catalogRev };
       break;
     case "sessionReady": {
-      // Startup diagnostics can appear even when the agent replayed no turns. A replay counts only
-      // when the session loaded (else it broke off), and when this window saw it from its start.
-      const seen = restarted.delete(id) || !(s.partial || s.placeholder);
+      // Startup diagnostics can appear even when the agent replayed no turns.
       const replayed = s.entries.some(isReplayed);
-      const whole = replayed && (s.fileHistory || (e.loaded && seen));
-      const view = replayed && !whole && (s.history || s.placeholder)
-        ? { ...s, entries: s.entries.filter((x) => !isReplayed(x)), toolCalls: {} }
-        : s;
+      let view = s;
+      if (replayed && !e.loaded && !s.fileHistory && (s.history || s.placeholder)) {
+        // The replay broke off, and the agent began a new session: it belongs to the turns that wait.
+        view = {
+          ...s,
+          history: mergeParts(s.history, { entries: s.entries.filter(isReplayed), toolCalls: s.toolCalls }),
+          entries: s.entries.filter((x) => !isReplayed(x)),
+          toolCalls: {},
+        };
+      }
+      // A replay goes back further than the newest page, but may still hold less than was saved.
+      const windowed = s.windowed && (!replayed || !e.loaded || s.fileHistory);
       next = {
         // A placeholder's turns wait on until its saved transcript is read.
-        ...(whole ? { ...view, history: null } : view.placeholder ? view : restoreWaiting(view, view.history, view.earlier, e.loaded)),
-        partial: s.partial && (!whole || s.fileHistory),
-        windowed: s.windowed && (!whole || s.fileHistory),
+        ...(view.placeholder ? view : restoreWaiting(view, view.history, view.earlier, e.loaded)),
+        partial: s.partial || (s.windowed && !windowed),
+        windowed,
         models: e.models ?? null,
         modes: e.modes ?? null,
         capabilities: e.capabilities ?? null,
@@ -1004,8 +1031,7 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
         questions: [],
       };
       if (next.placeholder) {
-        const pending = restoring.get(id);
-        if (pending?.loaded === undefined) restoreSaved(id, e.loaded, whole || (!!pending?.whole && !replayed));
+        if (!restoring.has(id)) restoreSaved(id, e.loaded);
       } else if (!e.loaded && !next.placeholder) {
         // An import whose session wouldn't load may have saved earlier history on the host.
         // Take it before a save writes over it.
@@ -1142,11 +1168,13 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
         toolCalls: endRunning(s.toolCalls, e.stopReason === "end_turn" ? "completed" : "failed"),
       };
       // The saved turns still wait, and no agent is starting: what came between them and this turn is unknown.
-      if (s.history && !s.placeholder && !restarted.has(id)) next = { ...next, partial: true };
+      if (s.history && !s.placeholder && (s.status === "ready" || s.status === "exited")) next = { ...next, partial: true };
       const read = restoring.get(id);
-      if (read?.loaded !== undefined) {
-        read.finished = next;
-        read.turns.push({ at: (next.history?.entries.length ?? 0) + next.entries.length, point: stepPoint });
+      if (read) {
+        Object.assign(read, { finished: next, stepPoint });
+        for (const x of next.entries) {
+          if (stepPoint && x.kind === "user" && x.promptId && !read.ended.has(x.promptId)) read.ended.set(x.promptId, stepPoint);
+        }
       }
       saveTranscript(id, next);
       {
@@ -1192,7 +1220,7 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
           busy: e.delivery === "steered" ? s.busy : true,
           // The message that started the agent went to `earlier` with the turns before it.
           earlier: !shown && s.earlier?.entries.some(isIt)
-            ? joinParts(null, { ...s.earlier, entries: s.earlier.entries.filter((x) => !isIt(x)) })
+            ? orNull({ ...s.earlier, entries: s.earlier.entries.filter((x) => !isIt(x)) })
             : s.earlier,
           // Sent as a turn of its own (a steer handed back): it is no longer waiting on one.
           entries: shown
@@ -1530,10 +1558,13 @@ export const useStore = create<Store>((set, get) => ({
   closeResumePicker: () => set({ resumePicker: null }),
   truncateCode: (id, entryIndex) => {
     flushCodeEvents(id);
-    set((st) => {
-      const s = st.code[id] ?? emptyCode();
-      return { code: { ...st.code, [id]: { ...s, entries: s.entries.slice(0, entryIndex), plan: null } } };
-    });
+    const s = get().code[id] ?? emptyCode();
+    const next = { ...s, entries: s.entries.slice(0, entryIndex), plan: null };
+    set((st) => ({ code: { ...st.code, [id]: next } }));
+    // Stored at once: what is still in the saved transcript comes back with the next start or reload.
+    const point = lastPoint.get(id);
+    if (!s.partial && !s.windowed) saveTranscript(id, next, { stepPoint: point }, true);
+    else if (!s.placeholder && !s.history && !gapped.has(id)) saveMerged(id, s, next.entries, point);
   },
 
   setMode: (mode) => set({ mode }),
@@ -1907,7 +1938,7 @@ export const useStore = create<Store>((set, get) => ({
     // Live events that arrive while the catch-up is in flight wait, so none is lost or doubled.
     attaching.set(id, []);
     restoring.delete(id);
-    restarted.delete(id);
+    behind.delete(id);
     lastPoint.delete(id);
     const finish = (point?: EventPoint | null) => {
       const held = attaching.get(id) ?? [];
@@ -1983,7 +2014,11 @@ export const useStore = create<Store>((set, get) => ({
     }
     const rev = get().agentConfigRev;
     const catalogRev = get().catalogRev;
-    const { events, fold } = pagedView ? { events: info.events, fold: false } : inOrder(info.events);
+    // The transcript loaded here can be older than the one the host's events continue from (that one is
+    // still on its way here), or newer (a window saved it again meanwhile): then it has some of them.
+    if (info.through && !covers(through, info.through)) behind.set(id, info.through);
+    const events = pagedView ? info.events
+      : inOrder(info.events.filter((e) => !info.through || !covers(through, (e as { _pt?: EventPoint })._pt)), !!info.through);
     set((st) => ({
       code: {
         ...st.code,
@@ -1991,15 +2026,14 @@ export const useStore = create<Store>((set, get) => ({
           ...emptyCode(),
           configRev: rev,
           catalogRev,
-          history: pagedView || fold ? null : history,
-          ...(fold && history ? history : {}),
+          history: pagedView ? null : history,
           earlier,
           placeholder,
           ...(pagedView ? { ...pagedView, toolCalls: paged!.toolCalls } : {}),
           status: "ready",
           busy: info.busy,
           // The host's events continue from a saved transcript's reach: if the transcript loaded here is
-          // another (a window saved it again meanwhile), this view lacks events between, and must not be saved.
+          // another, this view may lack events between, and is merged with the saved one when saved.
           partial: !!info.partial || placeholder || (!!info.through && !(through && through.s === info.through.s && through.n === info.through.n)),
           turnStartedAt: info.busy ? Date.now() : null,
         },

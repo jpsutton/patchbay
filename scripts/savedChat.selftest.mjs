@@ -264,6 +264,8 @@ try {
   const earlierTexts = texts(earlier);
   const withEarlier = { entries: old, toolCalls: {}, earlier: { entries: earlier, toolCalls: {} } };
   const running = (events, more = {}) => { attachAnswer = { running: true, busy: false, events, ...more }; };
+  /** The newest page of a longer session file; it holds updates, not events. */
+  const page = (events) => ({ updates: events.map((e) => e.update), start: 5, end: 9, promptsBefore: 3 });
   const inView = () => texts([...(view().earlier?.entries ?? []), ...(view().history?.entries ?? []), ...view().entries]);
   const inStore = () => {
     const saved = JSON.parse(stored);
@@ -396,7 +398,7 @@ try {
       await open();
       if (!lead) live(ready(true), readyStatus);
       live(...turn);
-    }, { view: [...oldTexts, ...newTexts], unchanged: true });
+    }, both(oldTexts, newTexts));
   }
   await check("window that starts listening in the middle of a replay", async () => {
     live(replay[1], ready(true), readyStatus, ...turn);
@@ -425,16 +427,16 @@ try {
     live(...turn);
   }, { view: [...oldTexts, ...newTexts], unchanged: true });
 
-  // 4c. A view known to be incomplete stays so over a restart, until a replay.
+  // 4c. A view that may lack saved turns is merged with them; the newest page alone is not saved.
   for (const button of [false, true]) {
     await check(`partial view, ${button ? "Restart button" : "restart"}, no replay`, async () => {
       running([ready(true)], { partial: true });
       await open();
       if (button) await start();
       live(restarting, starting, ready(true), readyStatus, ...turn);
-    }, { view: [...oldTexts, ...newTexts], unchanged: true });
+    }, both(oldTexts, newTexts));
     await check(`newest page only, ${button ? "Restart button" : "restart"}, no replay`, async () => {
-      running([ready(true)], { history: { updates: replay, start: 5, end: 9, promptsBefore: 3 } });
+      running([ready(true)], { history: page(replay) });
       await open();
       if (button) await start();
       live(restarting, starting, ready(false), readyStatus, ...turn);
@@ -446,7 +448,7 @@ try {
     live(restarting, starting, ...replay, ready(true), readyStatus, ...turn);
   }, both(oldTexts, newTexts));
   await check("newest page only stays unsaved at ready", async () => {
-    running([ready(true)], { history: { updates: replay, start: 5, end: 9, promptsBefore: 3 } });
+    running([ready(true)], { history: page(replay) });
     await open();
     live(...turn);
   }, { unchanged: true });
@@ -474,7 +476,7 @@ try {
   await check("late output of the old agent, then a replay", async () => {
     await open();
     live(restarting, chunk("late words"), starting, ...replay, ready(true), readyStatus, ...turn);
-  }, both(oldTexts, newTexts));
+  }, both(oldTexts, ["late words"], newTexts));
 
   // 4e. Turns that end while the saved chat is being read.
   for (const button of [false, true]) {
@@ -541,6 +543,169 @@ try {
     type();
     live(restarting, starting, ...failedStart);
   }, { view: [...oldTexts, "new question"], unchanged: true });
+  // Round 2: a replay is merged with the saved chat, never put in its place (see mergeChat).
+  const refusal = { kind: "notice", noticeKind: "refusal", text: "Upgrade your plan to continue" };
+  const withRefused = { entries: [{ kind: "user", text: "blue" }, refusal, ...old], toolCalls: {} };
+  const reload = async (answer) => {
+    await settle();
+    reset();
+    attachAnswer = answer;
+    await open();
+    await settle();
+  };
+  const stopped = { running: false, busy: false, events: [] };
+  for (const how of ["opened", "unopened"]) {
+    await check(`2.1 a replay without the refused message, ${how}`, async () => {
+      if (how === "opened") await open();
+      live(restarting, starting, ...replay, ready(true), readyStatus, ...turn);
+      await settle();
+      assert(stored.includes(refusal.text), "the refusal is stored");
+      await reload(stopped);
+    }, both(["blue"], oldTexts, newTexts), withRefused);
+  }
+  await check("2.1 a replay that ends early", async () => {
+    await open();
+    live(...turn, ...secondTurn, restarting, starting, ...replay, ready(true), readyStatus, ...thirdTurn);
+  }, both(oldTexts, newTexts, secondTexts, thirdTexts));
+  await check("2.1 a replay without the turn the agent died in", async () => {
+    await open();
+    live(...turn, ...secondTurn.slice(0, 2), { type: "status", state: "exited", message: null });
+    live(restarting, starting, ...replayOf(...oldTexts, ...newTexts), ready(true), readyStatus, ...thirdTurn);
+  }, both(oldTexts, newTexts, secondTexts, thirdTexts));
+  await check("2.1 a replay with part of the turn the agent died in", async () => {
+    await open();
+    live(...turn.slice(0, 2), restarting, starting, ...replayOf(...oldTexts, newTexts[0], "new"), ready(true), readyStatus, ...secondTurn);
+  }, both(oldTexts, newTexts, secondTexts));
+  await check("2.1 a whole replay after many restarts changes nothing", async () => {
+    await open();
+    for (let i = 0; i < 4; i++) live(restarting, starting, ...replay, ready(true), readyStatus);
+    live(...turn);
+    for (let i = 0; i < 4; i++) live(restarting, starting, ...replayOf(...oldTexts, ...newTexts), ready(true), readyStatus);
+    live(...secondTurn);
+  }, both(oldTexts, newTexts, secondTexts));
+
+  const removed = async (at) => {
+    await open();
+    live(...turn, ...secondTurn);
+    await settle();
+    st().truncateCode("s", at);
+    await settle();
+  };
+  await check("2.1 rewind is stored at once", async () => {
+    await removed(4);
+    assert.deepEqual(inStore(), [...oldTexts, ...newTexts]);
+    await reload(stopped);
+  }, both(oldTexts, newTexts));
+  await check("2.1 rewind to the first message, then reload", async () => {
+    await removed(0);
+    await reload(stopped);
+  }, both());
+  await check("2.1 rewind, restart with a replay, one turn", async () => {
+    await removed(2);
+    live(restarting, starting, ...replay, ready(true), readyStatus, ...thirdTurn);
+  }, both(oldTexts, thirdTexts));
+  await check("2.1 rewind, then a restart that an unopened window sees", async () => {
+    await removed(2);
+    reset();
+    live(restarting, starting, ...replay, ready(true), readyStatus, ...thirdTurn);
+  }, both(oldTexts, thirdTexts));
+  await check("2.1 rewind in a partial view", async () => {
+    running([ready(true)], { partial: true });
+    await open();
+    live(...turn, ...secondTurn);
+    st().truncateCode("s", 4);
+    await reload(stopped);
+  }, both(oldTexts, newTexts));
+
+  for (const how of ["no replay", "replay"]) {
+    for (const loaded of how === "replay" ? [true] : [false, true]) {
+      await check(`2.2 partial view, a turn, a restart, two turns, reload (${how}, loaded=${loaded})`, async () => {
+        running([ready(true)], { partial: true });
+        await open();
+        live(...turn, restarting, starting, ...(how === "replay" ? replay : []), ready(loaded), readyStatus, ...secondTurn, ...thirdTurn);
+        await reload(stopped);
+      }, both(oldTexts, newTexts, secondTexts, thirdTexts));
+    }
+  }
+  await check("2.2 partial view keeps what another window saved", async () => {
+    running([ready(true)], { partial: true });
+    await open();
+    stored = JSON.stringify({ entries: [...old, { kind: "user", text: newTexts[0], promptId: turn[0].promptId }, { kind: "agent", text: newTexts[1] }], toolCalls: {} });
+    live(...secondTurn);
+  }, both(oldTexts, newTexts, secondTexts));
+  await check("2.2 a transcript that lags behind the host's is not written over", async () => {
+    running([ready(true)], { through: point(9) });
+    await open();
+    live(...turn);
+  }, { view: [...oldTexts, ...newTexts], unchanged: true });
+  await check("2.2 a transcript newer than the host's answer shows its turns once", async () => {
+    running([ready(true), ...turn.map((e, i) => ({ ...e, _pt: point(11 + i) }))], { through: point(10), point: point(13) });
+    await open();
+    live(...secondTurn);
+  }, both(oldTexts, newTexts, secondTexts), { entries: [...old, { kind: "user", text: newTexts[0], promptId: turn[0].promptId }, { kind: "agent", text: newTexts[1] }], toolCalls: {}, through: point(13) });
+
+  await check("2.3 a notice before ready in an earlier replayed start", async () => {
+    running([ready(true), restarting, starting, notice, ...replay, readyStatus, ...turn, restarting, starting, ...replayOf(...oldTexts, ...newTexts), readyStatus]);
+    await open();
+    live(...secondTurn);
+  }, both(oldTexts, newTexts, secondTexts));
+
+  await check("2.4 new session, reload, then a restart with a replay", async () => {
+    running([ready(false)], { through: point(10), point: point(10) });
+    await open();
+    live(restarting, starting, ...replayOf(...newTexts), ready(true), readyStatus, ...secondTurn);
+  }, both(oldTexts, newTexts, secondTexts), { entries: [{ kind: "user", text: newTexts[0] }, { kind: "agent", text: newTexts[1] }], toolCalls: {}, earlier: { entries: old, toolCalls: {} }, through: point(10) });
+  await check("2.5 an open approval, question and usage survive a restart in the answer", async () => {
+    const permission = { type: "permission", requestId: "p1", request: { toolCall: { toolCallId: "t9", title: "rm", status: "pending", kind: "execute" }, options: [] } };
+    const usage = { type: "usage", usage: { used: 7 } };
+    running([ready(true), permission, { type: "question", requestId: "f1", form: {} }, usage, restarting, starting, ...replay, readyStatus, { ...turn[0], replay: true }], { busy: true });
+    await open();
+    assert.deepEqual(view().permissions.map((x) => x.requestId), ["p1"]);
+    assert.deepEqual(view().questions.map((x) => x.requestId), ["f1"]);
+    assert.deepEqual(view().usage, usage.usage);
+    live(...turn.slice(1));
+  }, both(oldTexts, newTexts));
+
+  await check("2.1 rewind with only the newest page shown, then a restart with a replay", async () => {
+    running([ready(true)], { history: page(replayOf(...oldTexts, ...newTexts)) });
+    await open();
+    st().truncateCode("s", 2);
+    await settle();
+    assert.deepEqual(inStore(), [...thirdTexts, ...oldTexts]);
+    live(restarting, starting, ...replayOf(...thirdTexts, ...oldTexts), ready(true), readyStatus, ...secondTurn);
+  }, both(thirdTexts, oldTexts, secondTexts), { entries: [...thirdTexts, ...oldTexts, ...newTexts].map((text, i) => ({ kind: i % 2 ? "agent" : "user", text })), toolCalls: {} });
+
+  // More ways to lose a turn.
+  await check("a short replay after the newest page only", async () => {
+    running([ready(true)], { history: page(replay) });
+    await open();
+    live(restarting, starting, ...replay, ready(true), readyStatus, ...turn);
+  }, both(thirdTexts, oldTexts, newTexts), { entries: [{ kind: "user", text: thirdTexts[0] }, { kind: "agent", text: thirdTexts[1] }, ...old], toolCalls: {} });
+  await check("a refused message through restarts with and without a replay, and reloads", async () => {
+    await open();
+    for (const [events, loaded] of [[replay, true], [[], true], [replay, true], [[replay[0], notice], false], [[], true]]) {
+      live(restarting, starting, ...events, ready(loaded), readyStatus);
+      await settle();
+    }
+    live(...turn);
+    await reload(stopped);
+    live(restarting, starting, ...replayOf(...newTexts), ready(true), readyStatus, ...secondTurn);
+    await reload(stopped);
+    assert(stored.includes(refusal.text));
+  }, both(["blue"], oldTexts, newTexts, secondTexts), withRefused);
+  await check("the same question asked again is not taken for the first", async () => {
+    await open();
+    const again = [{ ...user(old[0].text), promptId: "again" }, chunk(old[1].text), done];
+    live(...again, restarting, starting, ...replay, ready(true), readyStatus, ...turn);
+  }, both(oldTexts, oldTexts, newTexts));
+  await check("a message right after a rewind in a partial view", async () => {
+    running([ready(true)], { partial: true });
+    await open();
+    live(...turn);
+    await settle();
+    st().truncateCode("s", 2);
+    live(...secondTurn, restarting, starting, ready(true), readyStatus, ...thirdTurn);
+  }, both(oldTexts, secondTexts, thirdTexts));
 } finally {
   await server.close();
 }
