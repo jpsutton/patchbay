@@ -16,6 +16,7 @@ jobs:
   moved:
     if: github.repository == 'jpsutton/patchbay' && github.ref == 'refs/heads/staging'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
@@ -48,6 +49,7 @@ jobs:
     needs: [moved, windows]
     if: ${{ always() && github.repository == 'jpsutton/patchbay' && github.ref == 'refs/heads/staging' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       issues: write

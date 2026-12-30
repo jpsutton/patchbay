@@ -11,9 +11,15 @@ BOT = "github-actions[bot]"
 
 
 def gh_api(*args):
-    return subprocess.run(
-        ["gh", "api", *args], check=True, capture_output=True, text=True
-    ).stdout
+    try:
+        return subprocess.run(
+            ["gh", "api", *args], check=True, capture_output=True, text=True
+        ).stdout
+    except subprocess.CalledProcessError as error:
+        # gh's reason goes to the job log, never to the issue text.
+        if error.stderr:
+            print(error.stderr.strip(), file=sys.stderr)
+        raise
 
 
 def pages(endpoint):
@@ -64,7 +70,7 @@ def report(repo, sha, run_id):
         f"Commit: `{sha}`\n"
         f"Run: {server}/{repo}/actions/runs/{run_id}\n"
         f"Windows job: `{result}`\n"
-        "Artifact: `windows-test-logs`"
+        "Artifact: `windows-test-logs` (if uploaded)"
     )
     if number is not None:
         gh_api("--method", "POST", f"{issues}/{number}/comments", "-f", f"body={body}")

@@ -1,5 +1,7 @@
 """Offline tests for the nightly CLI, with gh replaced at the subprocess boundary."""
 
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -21,7 +23,8 @@ QUERY = (
     f"repos/{REPO}/actions/workflows/windows-nightly.yml/runs"
     f"?branch=staging&head_sha={SHA}&status=success&per_page=100"
 )
-BODY = f"Commit: `{SHA}`\nRun: {RUN_URL}\nWindows job: `{{}}`\nArtifact: `windows-test-logs`"
+BODY = f"Commit: `{SHA}`\nRun: {RUN_URL}\nWindows job: `{{}}`\nArtifact: `windows-test-logs` (if uploaded)"
+GH_STDERR = "gh: example failure (HTTP 403)"
 
 
 def run(conclusion="success", sha=SHA, number=98):
@@ -156,6 +159,26 @@ class Nightly(unittest.TestCase):
         self.check_report(
             [[[]], subprocess.CalledProcessError(1, "gh")], [self.create("failure")], 1,
         )
+
+    def test_failed_gh_call_prints_its_stderr_to_the_job_log(self):
+        failure = subprocess.CalledProcessError(1, "gh", stderr=GH_STDERR + "\n")
+        for name, check, args in (
+            ("history query", self.check_history, ([failure], "false")),
+            ("issue lookup", self.check_report, ([failure], [], 1)),
+            ("issue write", self.check_report, ([[[]], failure], [self.create("failure")], 1)),
+        ):
+            with self.subTest(name):
+                log = io.StringIO()
+                with contextlib.redirect_stderr(log):
+                    check(*args)
+                self.assertIn(GH_STDERR, log.getvalue())
+
+    def test_gh_stderr_stays_out_of_the_issue_text(self):
+        failure = subprocess.CalledProcessError(1, "gh", stderr=GH_STDERR + "\n")
+        for name, responses in (("issue lookup", [failure]), ("issue write", [[[]], failure])):
+            with self.subTest(name):
+                _, calls, _ = self.invoke("report", responses)
+                self.assertFalse([arg for call in calls for arg in call if GH_STDERR in arg])
 
 
 if __name__ == "__main__":
