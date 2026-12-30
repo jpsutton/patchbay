@@ -2577,6 +2577,12 @@ impl Db {
         Ok(())
     }
 
+    /// Delete the session unless it is archived, in one statement. Returns whether it was deleted.
+    pub fn delete_unarchived_code_session(&self, id: &str) -> Result<bool> {
+        let n = self.conn().execute("DELETE FROM code_sessions WHERE id = ?1 AND archived_at IS NULL", [id])?;
+        Ok(n > 0)
+    }
+
     pub fn code_transcript(&self, id: &str) -> Result<Option<String>> {
         Ok(self
             .conn()

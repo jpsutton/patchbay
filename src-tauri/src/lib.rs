@@ -1444,9 +1444,26 @@ async fn update_code_session(
 }
 
 async fn delete_code_session(state: &AppState, id: String) -> CmdResult<()> {
+    delete_code_session_as(state, id, false).await
+}
+
+/// [`delete_code_session`]; with `keep_archived` an archived session stays, even one archived while its agent is
+/// being stopped here.
+async fn delete_code_session_as(state: &AppState, id: String, keep_archived: bool) -> CmdResult<()> {
+    if keep_archived && state.db.get_code_session(&id)?.is_some_and(|s| s.archived_at.is_some()) {
+        return Ok(());
+    }
     let deadline = std::time::Instant::now() + NOTICE_BUDGET;
     stop_with_notices(state, &id, "the session was deleted", Some(deadline)).await;
     usage_reset::drop_waiting(state, &id, "the session was deleted", deadline).await;
+    if keep_archived {
+        #[cfg(test)]
+        hold_point(state, "discard").await;
+        // Before the cleanup below, which an archived session must not get.
+        if !state.db.delete_unarchived_code_session(&id)? {
+            return Ok(());
+        }
+    }
     state.code.titles.forget(&id);
     state.code.clear_turn_end(&id);
     // Must match the id `TerminalPane` opens with.
