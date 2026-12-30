@@ -113,10 +113,18 @@ fn role_title(role_name: &str, cwd: &str, now: chrono::NaiveDateTime, exists: im
     if exists(&title) { with(TITLE_MINUTE) } else { title }
 }
 
-/// Whether [`role_title`] made `title` for this role and folder, on any day.
+/// Whether [`role_title`] made `title` for this role and folder, on any day. The session's host may have cleaned and
+/// cut it (`clean_code_title`, for a role applied from a phone), so that form counts too.
 fn is_role_title(title: &str, role_name: &str, cwd: &str) -> bool {
+    let cut = title.strip_suffix('…').filter(|kept| kept.chars().count() == crate::CODE_TITLE_CAP);
     let dated = |date_len: usize, valid: fn(&str) -> bool| {
-        title.strip_prefix(&title_head(role_name, cwd, date_len)).is_some_and(|date| date.len() == date_len && valid(date))
+        let head = title_head(role_name, cwd, date_len);
+        let flat = crate::flat_code_title(&head);
+        let flat = flat.trim_start();
+        let whole = |head: &str| title.strip_prefix(head).is_some_and(|date| date.len() == date_len && valid(date));
+        // The cut can fall inside the date or before it.
+        let date_start = |d: &str| d.len() < date_len && d.bytes().zip(*b"0000-00-00 00:00").all(|(c, p)| if p == b'0' { c.is_ascii_digit() } else { c == p });
+        whole(&head) || whole(flat) || cut.is_some_and(|kept| kept.strip_prefix(flat).map_or(flat.starts_with(kept), date_start))
     };
     dated(10, |d| chrono::NaiveDate::parse_from_str(d, TITLE_DAY).is_ok())
         || dated(16, |d| chrono::NaiveDateTime::parse_from_str(d, TITLE_MINUTE).is_ok())
@@ -580,6 +588,29 @@ mod tests {
             "New session",
         ] {
             assert!(!is(other), "{other}");
+        }
+    }
+
+    /// pb-20261230-02: a session's host cleans and cuts a role title sent for a phone; a restart must still know it.
+    #[test]
+    fn a_role_title_the_host_cleaned_or_cut_still_counts_as_a_role_title() {
+        let mut folders: Vec<String> = (55..=95).map(|n| "p".repeat(n)).collect();
+        folders.extend(["🚀 app", "❤\u{fe0f} app", "👩\u{200d}💻 app", "app \u{200b}"].map(String::from));
+        for folder in &folders {
+            let cwd = format!("/srv/{folder}");
+            for (now, taken) in [("2026-12-23 13:00", false), ("2026-04-30 23:59", true)] {
+                let made = role_title("Steward", &cwd, at(now), |_| taken);
+                let stored = crate::clean_code_title(&made);
+                assert!(is_role_title(&made, "Steward", &cwd), "as made: {made:?}");
+                assert!(is_role_title(&stored, "Steward", &cwd), "as stored: {stored:?}");
+                assert!(!is_role_title(&stored, "Desk", &cwd), "another role: {stored:?}");
+            }
+        }
+        // Cut inside the date: what is left must be the start of a date, and the cut must be at the limit.
+        let (cwd, head) = (format!("/srv/{}", "p".repeat(65)), format!("S…: {} - ", "p".repeat(65)));
+        assert!(is_role_title(&format!("{head}2026-12-…"), "Steward", &cwd));
+        for typed in ["my notes…", "2026-12-", "2026-12…", "2026-12-2…"] {
+            assert!(!is_role_title(&format!("{head}{typed}"), "Steward", &cwd), "{typed}");
         }
     }
 }

@@ -3195,6 +3195,20 @@ mod tests {
         (Db::open(&dir.join("db.sqlite")).unwrap(), dir)
     }
 
+    /// pb-20261230-02: a role title is pinned over an automatic title, never over one a person typed.
+    #[test]
+    fn pinning_a_role_title_never_replaces_a_typed_title() {
+        let (db, _dir) = temp_db();
+        let id = db.create_code_session("/tmp/proj", None, "grok", "default").unwrap().id;
+        let row = || db.get_code_session(&id).unwrap().map(|s| (s.title, s.title_manual)).unwrap();
+        db.set_code_session_title(&id, "automatic", false).unwrap();
+        assert!(db.pin_code_session_title_if_automatic(&id, "Plain: proj - 2026-12-30").unwrap());
+        assert_eq!(row(), ("Plain: proj - 2026-12-30".into(), true));
+        db.set_code_session_title(&id, "typed", true).unwrap();
+        assert!(!db.pin_code_session_title_if_automatic(&id, "Plain: proj - 2026-12-31").unwrap());
+        assert_eq!(row(), ("typed".into(), true));
+    }
+
     /// pb-20261117-04: the role library round-trips, a session carries a role label, a delete leaves the label
     /// dangling, and reopening the database (the migration list runs again) keeps everything.
     #[test]

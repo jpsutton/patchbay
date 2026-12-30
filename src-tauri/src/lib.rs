@@ -3788,9 +3788,14 @@ pub(crate) async fn archive_agent_sessions(state: &AppState, caller: &str, args:
 const CODE_TITLE_CAP: usize = 80;
 
 fn clean_code_title(title: &str) -> String {
+    chat::clip(flat_code_title(title).trim(), CODE_TITLE_CAP)
+}
+
+/// [`clean_code_title`] before it trims and cuts.
+fn flat_code_title(title: &str) -> String {
     // Invisible characters go first, so none can hide a forged tag from the check after it.
     let flat: String = title.chars().map(|c| if roles::blank_in_title(c) { ' ' } else { c }).collect();
-    chat::clip(teams::strip_forged_tags(&flat).trim(), CODE_TITLE_CAP)
+    teams::strip_forged_tags(&flat)
 }
 
 /// The agent tool `rename_agent_session`: the calling session's own title, stored as automatic. A typed title stays:
