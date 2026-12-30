@@ -1168,30 +1168,40 @@ async fn a_notice_to_a_limited_sender_waits_for_its_reset() {
 /// Patchbay wraps it): one notice, which offers only the second for sending again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_notice_tells_held_messages_from_lost_ones() {
-    let n = node("held-mixed-notice");
+    held_and_lost("held-mixed-notice", true).await;
+    // The failure gives no reset: the notice names the one the message is held for.
+    held_and_lost("held-mixed-known", false).await;
+}
+
+async fn held_and_lost(name: &str, reset_given: bool) {
+    let n = node(name);
     let prompts = stand_ins(&n.state);
     let (source, target) = (session(&n, "codex"), session(&n, "grok"));
     let origin = format!("agent:{}:{source}", n.state.mesh.node_id());
     let wrapped = agent_messaging::peer_prompt_text("S", &source, "Mac", "node", "do it");
     let message = |id: &str, text: &str| turn_failure::TurnMessage { id: id.into(), origin: origin.clone(), text: text.into(), acted: false };
     let reset = (now() + 42 * 60) as u64;
+    let resets_at = reset_given.then_some(reset * 1000);
+    if !reset_given {
+        limit(&n, &target, reset as i64);
+    }
     let ended = turn_failure::TurnEnded {
         session_id: target.clone(),
         turn_id: "lost".into(),
         outcome: "error",
         messages: vec![message("lost", "do it"), message("kept", &wrapped)],
         tool_calls: 0,
-        failure: Some(turn_failure::Failure { kind: "rate_limit".into(), resets_at: Some(reset * 1000) }),
+        failure: Some(turn_failure::Failure { kind: "rate_limit".into(), resets_at }),
     };
     notify_turn_failure(&n.state, ended).await;
     assert_eq!((rows(&n), state_of(&n, "kept")), (1, "held".into()));
     let got = asked(&prompts, &source);
     assert_eq!(got.len(), 1, "{got:?}");
     let notice = notice_of(&got[0].1);
-    assert_eq!((&notice["messageIds"], &notice["rewakeAt"], &notice["resetsAt"]), (&json!(["kept", "lost"]), &json!(reset), &json!(reset * 1000)));
+    assert_eq!((&notice["messageIds"], &notice["rewakeAt"], &notice["resetsAt"]), (&json!(["kept", "lost"]), &json!(reset), &json!(resets_at)));
     let text = notice["message"].as_str().unwrap();
     assert!(text.contains("deliver again after the reset: kept. Do not resend it.") && text.contains("Not started: lost."), "{text}");
-    assert!(text.contains(" (in 42m).") && !text.contains(&reset.to_string()), "{text}");
+    assert!(text.contains(" (in 42m).") && !text.contains("No reset time") && !text.contains(&reset.to_string()), "{text}");
 }
 
 /// Who sent it is asked again at the release: an archived sender, or a computer that left, sends nothing.
