@@ -37,6 +37,9 @@ const GROUP_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 /// A running command.
 pub struct Running {
     buf: Arc<Mutex<String>>,
+    /// Its process group. Only the command's own task signals it.
+    #[cfg(test)]
+    #[cfg_attr(windows, allow(dead_code))]
     pid: Option<u32>,
     /// `Some(code)` once it ended (`-1` when killed or without a code).
     done: watch::Receiver<Option<i32>>,
@@ -146,31 +149,23 @@ impl Registry {
     }
 
     async fn kill_all_with_budgets(&self, timeout: Duration, done_timeout: Duration) -> Result<()> {
-        // Each foreground command's own task signals its group: it knows whether the leader was reaped.
-        self.kill_shells(self.cancel_foreground(), timeout, done_timeout).await
+        let mut done = self.cancel_foreground();
+        // Also the background commands that are over: one whose ending was not confirmed is an error here.
+        done.extend(self.shells.lock().unwrap().values().map(|b| b.run.done.clone()));
+        self.kill_shells(done, timeout, done_timeout).await
     }
 
-    /// Stop the background commands, and wait for them and for what `done` tells of.
+    /// Stop the background commands that still run, and wait for them and for what `done` tells of.
+    /// Each command's own task signals its group: it knows whether the leader was reaped. One that
+    /// ended is left alone, and so are the children it left behind.
     async fn kill_shells(&self, mut done: Vec<watch::Receiver<Option<i32>>>, timeout: Duration, done_timeout: Duration) -> Result<()> {
-        let mut groups = Vec::new();
-        for b in self.shells.lock().unwrap().values() {
+        for b in self.shells.lock().unwrap().values().filter(|b| b.run.done.borrow().is_none()) {
             b.run.kill.cancel();
             done.push(b.run.done.clone());
-            groups.push(b.run.pid);
         }
-        tokio::time::timeout(timeout, async move {
-            let mut first_error = None;
-            for pgid in groups {
-                if let Err(error) = terminate_tree(pgid).await {
-                    if first_error.is_none() { first_error = Some(error); }
-                }
-            }
-            if let Err(error) = wait_done_receivers_with(done, done_timeout).await {
-                if first_error.is_none() { first_error = Some(error); }
-            }
-            if let Some(error) = first_error { return Err(error); }
-            Ok(())
-        }).await.map_err(|_| anyhow!("native shell shutdown exceeded its deadline"))?
+        tokio::time::timeout(timeout, wait_done_receivers_with(done, done_timeout))
+            .await
+            .map_err(|_| anyhow!("native shell shutdown exceeded its deadline"))?
     }
 
     /// A foreground command whose ending could not be confirmed.
@@ -185,6 +180,19 @@ impl Registry {
         let (kill, (end, done)) = (CancellationToken::new(), watch::channel(None));
         self.foreground.lock().unwrap().push((kill.clone(), done));
         (kill, end)
+    }
+
+    /// A running background command whose ending cannot be confirmed once it is told to stop.
+    #[cfg(test)]
+    pub(crate) fn add_unconfirmed_background(&self) {
+        let (ended, done) = watch::channel(None);
+        let kill = CancellationToken::new();
+        let run = Running { buf: Default::default(), pid: None, done, kill: kill.clone() };
+        self.shells.lock().unwrap().insert("bash_unconfirmed".into(), Arc::new(Background { run, read: Mutex::new(0) }));
+        tokio::spawn(async move {
+            kill.cancelled().await;
+            let _ = ended.send(Some(-2));
+        });
     }
 }
 
@@ -296,9 +304,7 @@ fn spawn_shell(
             status = child.wait() => status.ok().and_then(|s| s.code()).unwrap_or(-1),
             _ = kill2.cancelled() => {
                 let stop_result = terminate_tree(pid).await;
-                let kill_result = child.start_kill().map_err(anyhow::Error::from);
-                let wait_result = wait_for_child_exit_with(kill_result, child.wait(), CHILD_STOP_TIMEOUT).await;
-                if stop_result.is_ok() && wait_result.is_ok() { -1 } else { -2 }
+                end_child(&mut child, stop_result).await
             }
         };
         group.0 = None; // reaped or already killed above: from here the id may name another group
@@ -306,21 +312,58 @@ fn spawn_shell(
         let _ = tokio::time::timeout(Duration::from_millis(500), futures::future::join_all(readers)).await;
         let _ = done_tx.send(Some(code));
     });
-    Ok(Running { buf, pid, done: done_rx, kill })
+    Ok(Running {
+        buf,
+        #[cfg(test)]
+        pid,
+        done: done_rx,
+        kill,
+    })
 }
 
-/// Removes the file a foreground command leaves its working directory in, however the call ends.
+/// End and reap a command whose group was told to stop with `stop_result`; returns its exit code.
+async fn end_child(child: &mut tokio::process::Child, stop_result: Result<()>) -> i32 {
+    if stop_result.is_err() {
+        // Once more for the whole group. The id is the command's own: `id` is None once it is reaped.
+        drop(GroupGuard(child.id()));
+    }
+    let kill_result = child.start_kill().map_err(anyhow::Error::from);
+    let wait_result = wait_for_child_exit_with(kill_result, child.wait(), CHILD_STOP_TIMEOUT).await;
+    if stop_result.is_ok() && wait_result.is_ok() { -1 } else { -2 }
+}
+
+/// The file a foreground command leaves its working directory in, in a folder of its own that only
+/// the user can read. Both are removed on drop.
 struct CwdFile(PathBuf);
+
+impl CwdFile {
+    /// `None` when the folder cannot be made: the command then runs without telling its directory.
+    fn new() -> Option<CwdFile> {
+        let dir = std::env::temp_dir().join(format!("pb-cwd-{}", uuid::Uuid::new_v4())); // pb-tmp-ok: product code, removed on drop
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir).ok()?;
+        Some(CwdFile(dir.join("cwd")))
+    }
+}
 
 impl Drop for CwdFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        if let Some(dir) = self.0.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 }
+
+/// The groups `terminate_tree` was called for.
+#[cfg(all(test, unix))]
+static TERMINATED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 #[cfg(unix)]
 async fn terminate_tree(pid: Option<u32>) -> Result<()> {
     if let Some(pid) = pid {
+        #[cfg(test)]
+        TERMINATED.lock().unwrap().push(pid);
         // The command leads its own process group. Give children a brief graceful stop before
         // escalating; the session close does not complete until this task reaps the leader.
         ensure_safe_group(pid)?;
@@ -376,8 +419,11 @@ where
     Fut: std::future::Future<Output = Result<bool>>,
 {
     loop {
-        if !probe().await? { return Ok(()); }
+        let live = probe().await;
+        if let Ok(false) = live { return Ok(()); }
         if tokio::time::Instant::now() >= deadline {
+            // A probe that failed (a slow `ps`) is repeated until here.
+            live?;
             return Err(anyhow!("shell process group remained live after termination deadline"));
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -445,21 +491,23 @@ where
     }
 }
 
+/// Wait until every command is over; the first error counts, after the wait for the others.
 async fn wait_done_receivers_with(
     receivers: Vec<watch::Receiver<Option<i32>>>,
     timeout: Duration,
 ) -> Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut result = Ok(());
     for receiver in receivers {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let exit_code = tokio::time::timeout(remaining, wait_done(receiver))
-            .await
-            .map_err(|_| anyhow!("native shell did not report stopped before the deadline"))?;
-        if exit_code == -2 {
-            return Err(anyhow!("native shell process cleanup failed; refusing session reuse"));
-        }
+        let ended = match tokio::time::timeout(remaining, wait_done(receiver)).await {
+            Err(_) => Err(anyhow!("native shell did not report stopped before the deadline")),
+            Ok(-2) => Err(anyhow!("native shell process cleanup failed; refusing session reuse")),
+            Ok(_) => Ok(()),
+        };
+        result = result.and(ended);
     }
-    Ok(())
+    result
 }
 
 // --- Bash ---
@@ -530,7 +578,7 @@ itself; a pattern that does is refused."
             return start_background(session, &ctx.call_id, self.title(&input), command, &dir);
         }
         let timeout_ms = u64_arg(&input, "timeout").unwrap_or(ctx.session.host.settings().limits.shell_timeout_ms).clamp(1, MAX_TIMEOUT_MS);
-        let cwd_file = CwdFile(std::env::temp_dir().join(format!("pb-cwd-{}", uuid::Uuid::new_v4()))); // pb-tmp-ok: product code, removed on drop
+        let cwd_file = CwdFile::new();
         let stream_ctx = (ctx.session.clone(), ctx.call_id.clone());
         let on_chunk: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |t: &str| {
             stream_ctx.0.update(json!({
@@ -539,7 +587,7 @@ itself; a pattern that does is refused."
                 "_meta": {"terminal_output_delta": {"data": t}},
             }));
         });
-        let mut run = match spawn_shell(command, &dir, Some(cwd_file.0.clone()), Some(on_chunk)) {
+        let mut run = match spawn_shell(command, &dir, cwd_file.as_ref().map(|f| f.0.clone()), Some(on_chunk)) {
             Ok(r) => r,
             Err(e) => return ToolOutput::error(e),
         };
@@ -558,10 +606,17 @@ itself; a pattern that does is refused."
             // turn goes on. Its `cd` is lost.
             Err("background") => {
                 stop_on_drop.disarm();
-                session.shells.foreground.lock().unwrap().retain(|(_, done)| !done.same_channel(&run.done));
+                let moved = run.done.clone();
                 // What it printed so far goes to the model now, so BashOutput starts after it.
                 let so_far = run.output();
                 let id = adopt(session, &ctx.call_id, self.title(&input), command, run, so_far.len());
+                // Only now: a stop at any moment finds the command in one of the two lists.
+                session.shells.foreground.lock().unwrap().retain(|(_, done)| !done.same_channel(&moved));
+                // The command still writes the file when it ends.
+                tokio::spawn(async move {
+                    wait_done(moved).await;
+                    drop(cwd_file);
+                });
                 let mut text = clip_middle(so_far.trim_end(), MODEL_OUTPUT_CHARS);
                 if !text.is_empty() {
                     text.push('\n');
@@ -591,7 +646,7 @@ itself; a pattern that does is refused."
                 return out;
             }
         };
-        if let Ok(new_dir) = std::fs::read_to_string(&cwd_file.0) {
+        if let Some(Ok(new_dir)) = cwd_file.as_ref().map(|f| std::fs::read_to_string(&f.0)) {
             let new_dir = PathBuf::from(new_dir.trim());
             if new_dir.is_dir() {
                 *session.shells.cwd.lock().unwrap() = Some(new_dir);
@@ -989,5 +1044,211 @@ mod tests {
         let path = run.output();
         assert_eq!(Some(path.trim()), crate::proc::child_path(None).as_deref(), "the shell's PATH");
         assert!(path.split(':').any(|d| d == "/opt/homebrew/bin"), "{path}");
+    }
+
+    fn times_terminated(pid: u32) -> usize {
+        TERMINATED.lock().unwrap().iter().filter(|p| **p == pid).count()
+    }
+
+    fn add_background(registry: &Registry, id: &str, run: Running) -> (u32, watch::Receiver<Option<i32>>) {
+        let (pid, done) = (run.pid.unwrap(), run.done.clone());
+        registry.shells.lock().unwrap().insert(id.into(), Arc::new(Background { run, read: Mutex::new(0) }));
+        (pid, done)
+    }
+
+    #[tokio::test]
+    async fn stop_acts_only_on_background_commands_that_still_run() {
+        let dir = std::env::temp_dir();
+        let registry = Registry::default();
+        let (ended, ended_done) = add_background(&registry, "ended", spawn_shell("exit 0", &dir, None, None).unwrap());
+        let (running, running_done) = add_background(&registry, "running", spawn_shell("sleep 20 & sleep 20", &dir, None, None).unwrap());
+        assert_eq!(wait_done(ended_done).await, 0);
+        registry.kill_background().await.unwrap();
+        assert_eq!(*running_done.borrow(), Some(-1), "the running command is stopped");
+        assert!(!shell_group_has_live_members(running).await.unwrap(), "its children are gone too");
+        assert_eq!((times_terminated(ended), times_terminated(running)), (0, 1));
+    }
+
+    /// A second Stop has nothing left to act on; the end of the session still reports the command.
+    #[tokio::test]
+    async fn an_unconfirmed_command_is_still_reported_after_a_second_stop() {
+        let registry = Registry::default();
+        registry.add_unconfirmed_background();
+        assert!(registry.kill_background().await.is_err(), "the first stop reports it");
+        registry.kill_background().await.unwrap();
+        let error = registry.kill_all().await.expect_err("the end of the session reports it");
+        assert!(error.to_string().contains("refusing session reuse"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_session_end_reports_an_unconfirmed_command_without_stopping_it_again() {
+        let registry = Registry::default();
+        let kill = CancellationToken::new();
+        let run = Running { buf: Default::default(), pid: None, done: watch::channel(Some(-2)).1, kill: kill.clone() };
+        registry.shells.lock().unwrap().insert("unconfirmed".into(), Arc::new(Background { run, read: Mutex::new(0) }));
+        let (_, ended) = add_background(&registry, "ended", spawn_shell("exit 3", &std::env::temp_dir(), None, None).unwrap());
+        assert_eq!(wait_done(ended).await, 3);
+        let error = registry.kill_all().await.expect_err("the end of the session reports it");
+        assert!(error.to_string().contains("refusing session reuse"), "{error}");
+        assert!(!kill.is_cancelled(), "it is not told to stop again");
+    }
+
+    /// The output of what a command left behind is still being read, so it is not reported ended yet.
+    #[tokio::test]
+    async fn stop_leaves_a_command_alone_once_its_shell_is_reaped() {
+        let registry = Registry::default();
+        let run = spawn_shell("sleep 2 & exit 0", &std::env::temp_dir(), None, None).unwrap();
+        let (pid, done) = add_background(&registry, "reaped", run);
+        // SAFETY: plain syscall; signal 0 only asks whether the process is there.
+        while unsafe { libc::kill(pid as i32, 0) } == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        registry.kill_background().await.unwrap();
+        assert_eq!((*done.borrow(), times_terminated(pid)), (Some(0), 0));
+    }
+
+    #[tokio::test]
+    async fn the_wait_covers_every_command_when_one_is_unconfirmed() {
+        let (ended, second) = watch::channel(None);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = ended.send(Some(-1));
+        });
+        let result = wait_done_receivers_with(vec![watch::channel(Some(-2)).1, second.clone()], Duration::from_secs(5)).await;
+        assert!(result.unwrap_err().to_string().contains("refusing session reuse"));
+        assert_eq!(*second.borrow(), Some(-1), "the second command is waited for");
+    }
+
+    #[tokio::test]
+    async fn a_failed_probe_is_repeated_until_the_deadline() {
+        let mut probes = 0;
+        let result = wait_shell_group_exit_with(tokio::time::Instant::now() + Duration::from_secs(5), || {
+            probes += 1;
+            let answer = if probes < 3 { Err(anyhow!("injected slow probe")) } else { Ok(false) };
+            async move { answer }
+        }).await;
+        assert!(result.is_ok(), "{result:?}");
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(40);
+        let result = wait_shell_group_exit_with(deadline, || async { Err(anyhow!("injected slow probe")) }).await;
+        assert!(result.unwrap_err().to_string().contains("injected slow probe"));
+    }
+
+    #[tokio::test]
+    async fn the_whole_group_is_killed_when_its_stop_failed() {
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 20 & echo started; wait"])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = child.id().unwrap();
+        let mut group = GroupGuard(Some(pgid));
+        child.stdout.take().unwrap().read_exact(&mut [0u8; 7]).await.unwrap();
+        assert_eq!(end_child(&mut child, Err(anyhow!("injected stop failure"))).await, -2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        wait_shell_group_exit_with(deadline, || shell_group_has_live_members(pgid)).await.expect("no member is left");
+        group.0 = None;
+    }
+
+    struct NoModelHost(PathBuf);
+
+    #[async_trait]
+    impl crate::host::Host for NoModelHost {
+        fn models(&self) -> Vec<crate::host::ModelInfo> {
+            Vec::new()
+        }
+
+        async fn model_client(&self, _: &str) -> Result<crate::host::ModelClient, String> {
+            Err("no model in tests".into())
+        }
+
+        fn data_dir(&self) -> PathBuf {
+            self.0.clone()
+        }
+    }
+
+    /// Run `command` as a foreground Bash call of a new session in `dir`.
+    fn call_bash(dir: &Path, command: &str) -> (Arc<Session>, tokio::task::JoinHandle<ToolOutput>) {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, incoming) = crate::rpc::connect(a, b);
+        let host = Arc::new(NoModelHost(dir.join("data")));
+        let session = Session::new("shell-test".into(), dir.to_path_buf(), host, peer, "mock".into(), crate::session::Mode::Default);
+        let ctx = ToolCtx { session: session.clone(), call_id: "c".into(), cancel: Default::default() };
+        let input = json!({"command": command, "description": "test"});
+        let call = tokio::spawn(async move {
+            let _incoming = incoming;
+            Bash.run(input, &ctx).await
+        });
+        (session, call)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_command_moved_to_the_background_is_always_in_one_of_the_lists() {
+        let dir = crate::test_dir::TestDir::new("shell-adopt");
+        let (session, call) = call_bash(&dir, "sleep 20");
+        let started = std::time::Instant::now();
+        while session.shells.foreground.lock().unwrap().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5), "the command starts");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (listed, background) = {
+            // While this is held the call cannot take its command off the foreground list.
+            let foreground = session.shells.foreground.lock().unwrap();
+            let started = std::time::Instant::now();
+            while session.shells.shells.lock().unwrap().is_empty() && started.elapsed() < Duration::from_secs(3) {
+                session.shells.background_foreground();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            (foreground.len(), session.shells.shells.lock().unwrap().len())
+        };
+        call.await.unwrap();
+        session.shells.kill_all().await.unwrap();
+        assert_eq!((listed, background), (1, 1), "it is a background command before it leaves the foreground list");
+    }
+
+    /// Starts a command, moves it to the background, and returns the file it leaves its working
+    /// directory in. It runs for one more second.
+    async fn moved_to_background(dir: &Path) -> (Arc<Session>, PathBuf) {
+        let (session, call) = call_bash(dir, "printf %s \"$BASH_EXECUTION_STRING\" > script.new; mv script.new script; sleep 1");
+        let started = std::time::Instant::now();
+        let script = loop {
+            if let Ok(script) = std::fs::read_to_string(dir.join("script")) {
+                break script;
+            }
+            assert!(started.elapsed() < Duration::from_secs(5), "the command starts");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        session.shells.background_foreground();
+        let out = call.await.unwrap();
+        assert!(out.text_of().contains("moved to the background"), "{}", out.text_of());
+        let file = script.split("pwd -P > '").nth(1).and_then(|rest| rest.split('\'').next()).expect("the script names the file");
+        (session, file.into())
+    }
+
+    #[tokio::test]
+    async fn the_cwd_file_is_in_a_folder_of_the_user_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_dir::TestDir::new("shell-cwd-mode");
+        let (session, file) = moved_to_background(&dir).await;
+        let folder = file.parent().unwrap().to_path_buf();
+        let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+        session.shells.kill_all().await.unwrap();
+        assert_ne!(folder, std::env::temp_dir(), "it has its own folder");
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[tokio::test]
+    async fn the_cwd_file_is_gone_after_a_background_command_ends() {
+        let dir = crate::test_dir::TestDir::new("shell-cwd-gone");
+        let (session, file) = moved_to_background(&dir).await;
+        let done = session.shells.shells.lock().unwrap()["bash_1"].run.done.clone();
+        assert_eq!(wait_done(done).await, 0);
+        let started = std::time::Instant::now();
+        while file.exists() && started.elapsed() < Duration::from_secs(2) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let left = file.exists();
+        let _ = std::fs::remove_file(&file);
+        assert!(!left, "{} is still there", file.display());
     }
 }

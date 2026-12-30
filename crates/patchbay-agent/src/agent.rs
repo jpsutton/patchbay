@@ -127,13 +127,12 @@ async fn serve_agent(agent: Arc<Agent>, mut incoming: tokio::sync::mpsc::Unbound
                     // Cancellation is cooperative; a turn stuck in a tool or subagent ignores
                     // it and would hold the session past the stop. Its saved state is on disk.
                     s.abort_turn();
-                    let (foreground, stop_result) = tokio::join!(s.shells.stop_foreground(), s.shells.kill_background());
-                    // Its command has been told to stop; that alone must not end the connection.
-                    if foreground.is_err() {
-                        tracing::warn!(session = %s.id, "a stopped command could not be confirmed ended; the session goes on");
+                    let (foreground, background) = tokio::join!(s.shells.stop_foreground(), s.shells.kill_background());
+                    // Its commands have been told to stop; that alone must not end the connection.
+                    for error in [foreground, background].into_iter().filter_map(Result::err) {
+                        tracing::warn!(session = %s.id, %error, "a stopped command could not be confirmed ended; the session goes on");
                     }
                     s.agents.stop_background();
-                    stop_result?;
                 }
             }
         }
@@ -980,5 +979,64 @@ mod tests {
         }
         drop(to);
         tokio::time::timeout(std::time::Duration::from_secs(5), serving).await.expect("the agent ends").unwrap().unwrap();
+    }
+
+    /// Collects the fields of every event as text.
+    struct Log(Arc<std::sync::Mutex<String>>);
+
+    impl tracing::Subscriber for Log {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields<'a>(&'a mut String);
+            impl tracing::field::Visit for Fields<'_> {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    self.0.push_str(&format!("{field}={value:?} "));
+                }
+            }
+            event.record(&mut Fields(&mut self.0.lock().unwrap()));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Stop logs a background command that cannot be confirmed ended, and the agent serves on.
+    #[tokio::test]
+    async fn a_stop_that_cannot_confirm_a_background_command_ended_keeps_the_connection() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let log = Arc::new(std::sync::Mutex::new(String::new()));
+        let _log = tracing::subscriber::set_default(Log(log.clone()));
+        let data = crate::test_dir::TestDir::new("stop-unconfirmed-bg");
+        let (mut to, agent_in) = tokio::io::duplex(1 << 16);
+        let (agent_out, from) = tokio::io::duplex(1 << 16);
+        let (peer, incoming) = rpc::connect(agent_in, agent_out);
+        let host = Arc::new(StuckHost(data.to_path_buf()));
+        let s = Session::new(STORED.into(), data.to_path_buf(), host.clone(), peer.clone(), "mock-model".into(), Mode::Default);
+        let agent = Arc::new(Agent { host, peer, sessions: Sessions::default(), subagents_cap: Default::default() });
+        agent.sessions.lock().unwrap().insert(STORED.into(), s.clone());
+        let serving = tokio::spawn(serve_agent(agent, incoming));
+        let mut lines = tokio::io::BufReader::new(from).lines();
+        s.shells.add_unconfirmed_background();
+        // The second round stops the session with the unconfirmed command still on its list.
+        for id in [1, 2] {
+            let stop = json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": STORED}});
+            let ask = json!({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": {}});
+            to.write_all(format!("{stop}\n{ask}\n").as_bytes()).await.unwrap();
+            let line = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line()).await;
+            let line = line.unwrap_or_else(|_| panic!("request {id} is not answered; the agent still serves: {}", !serving.is_finished()));
+            let answer: Value = serde_json::from_str(&line.unwrap().expect("the agent is connected")).unwrap();
+            assert_eq!((&answer["id"], &answer["result"]["protocolVersion"]), (&json!(id), &json!(1)), "{answer}");
+        }
+        let logged = log.lock().unwrap().clone();
+        assert_eq!(logged.matches("could not be confirmed ended").count(), 1, "{logged}");
+        drop(to);
+        tokio::time::timeout(std::time::Duration::from_secs(5), serving).await.expect("the agent ends").unwrap()
+            .expect_err("the end of the session reports the unconfirmed command");
     }
 }
