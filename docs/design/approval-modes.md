@@ -25,20 +25,41 @@ What Patchbay never sees, it can't gate. Each agent lists those gaps (see "Per-a
 
 ## Classifying a request
 
-`classify(tool_call, options, cwd)` returns one class. It uses the merged tool call that `UiClient::merged_tool_call` already builds, so `locations` from earlier updates count.
+`classify(tool_call, options, cwd)` returns one class. It uses the merged tool call that `UiClient::merged_tool_call` already builds, so `locations` from earlier updates count. When a later message for the same call replaces its kind, `locations`, `content` or `rawInput`, the files the earlier one named are judged too, and one that couldn't be read still counts; the card shows the latest message. Per call, Patchbay remembers the replaced fields of up to 64 messages and up to 1024 paths. Past either limit the call can't be read.
 
 | Class | Matches |
 |---|---|
 | Decision | kind `switch_mode`; any option id starting `exit-plan-`; Cursor's AskQuestion (an option id `__ask_question_skip__`, or no reject option at all). Not a safety prompt: the user is being asked to choose. |
-| Read | kind `read`, `search` or `think`, with every path inside the project. A `search` with no path but a query or URL counts as Network (Cursor's WebSearch). |
-| Project edit | kind `edit` or `move`, with every path inside the project and none protected. |
+| Read | kind `read`, `search` or `think`, with every path it names inside the project and none protected, or naming no path at all. One that is titled "Web search" or has a `url`, or that names no path and has a `searchTerm`, counts as Network (Cursor's WebSearch), unless it is Outside. |
+| Project edit | kind `edit` or `move`, with every path inside the project and none protected. A move names both ends. |
 | Delete | kind `delete`, or an `edit` that the agent titles as a delete (Cursor sends deletes as `edit`). |
 | Shell | kind `execute`. |
 | Network | kind `fetch`, and web searches as above. |
-| Outside | any path outside the project, or a protected path. |
-| Unknown | kind `other`, a missing kind, or paths that can't be read. |
+| Outside | any path outside the project, or a protected path. Also a `read`, `search` or `think` that can't be read. |
+| Unknown | kind `other`, a missing kind, an `edit`, `move` or `delete` that names no path or can't be read, or a `move` that doesn't name both where it starts and where it ends (two fields for the same end count as one). |
 
-Paths come from `locations[].path` and the usual `rawInput` keys (`path`, `file_path`, `target_file`, `filePath`, `source`, `destination`). Each one is resolved against the cwd and canonicalized, following symlinks. A path whose parent doesn't exist yet resolves through its nearest existing ancestor. An edit that names no path is Unknown, never Project edit.
+Paths come from `locations[].path`, the `path` of each diff in `content`, and the usual `rawInput` keys (`path`, `paths`, `file_path`, `filePath`, `absolute_path`, `target_file`, `notebook_path`, `source`, `destination`, `old_path`, `new_path`, `oldPath`, `newPath`; for a move also `from`, `to`, `target` and `dest`). `directory` (every file kind), `dest` (every file kind) and `target` (edits and deletes) are judged too, also inside the objects of a `paths` list.
+
+Every path found is judged, but only some fields say which file the call works on: `locations[].path`, the text entries of `paths`, and at the top of `rawInput` the keys `path`, `file_path`, `filePath`, `target_file`, `notebook_path`, `source`, `destination`, `old_path` and `new_path`. For an `edit`, the diffs in `content` do too. A call with none of these names no file, so an edit, move or delete with only `oldPath` and `newPath`, `from` and `to`, `absolute_path` or objects in `paths` is Unknown.
+
+These fields are judged as well and name no file either, at the top of `rawInput` and inside the objects of its lists:
+
+- `uri` and `file` (every file kind). A `file:` URL is judged as written and as the path it opens; a URL of another kind can't be read.
+- `files` (every file kind): a list of paths, or of objects with the fields named here.
+- `changes` (edits, moves and deletes): an object whose keys are paths, or a list of objects with the fields named here. In a change, `move_path` and `movePath` are read too, also one object further in (`kind`, `update`). Both names are read in the entries of `files`, and elsewhere in an edit, move or delete, as well.
+
+A call can't be read when:
+
+- `rawInput` is not an object, or `locations` is not a list;
+- a location has no text `path`;
+- a field named above holds something else than the text or list it should;
+- an entry of `files` names nothing;
+- a path is longer than 4096 bytes;
+- for an edit, move or delete also: `content` is not a list, an entry of it has no `type`, a location or diff has an empty path or a diff none, or an entry of `paths` or `changes` names nothing.
+
+A missing or null field is fine, and so is an empty text in a field of `rawInput`. An edit that names its files only in diffs is a Project edit when every diff path is read, inside the project and unprotected, and nothing else in the call is unreadable. A team worker on Patchbay's own agent still asks for such an edit. A move or delete that names its files only in diffs is Unknown.
+
+Each path is judged at every place it can mean, and all of them have to be inside the project and unprotected: resolved against the cwd the way the system does it, following symlinks before `..`; and with `..` removed as text, both as written and with its symlinks followed. A path whose parent doesn't exist yet resolves through its nearest existing ancestor, and what follows a `..` after that is looked up again. Such a path is also judged without following the links after that `..`, except a link to the project folder itself, and both results have to be inside. The project folder itself may be reached through a link. An edit that names no path is Unknown, never Project edit.
 
 Protected paths count as Outside even inside the project: `.git/`, `.env` and `.env.*` (but not `.env.example`), and the agents' own config directories (`.claude/`, `.cursor/`, `.grok/`, `.opencode/`, `.kilocode/`).
 
@@ -59,11 +80,13 @@ Precedence, first match wins:
 
 1. Decision: ask the user.
 2. A Patchbay deny rule matches (phase 3): pick `reject_once`.
-3. A saved always-allow rule matches: allow.
+3. A saved always-allow rule matches and applies to the class: allow. Saved rules follow the same path classes as the modes: they don't apply to Outside, nor to an edit, move or delete that is Unknown. Those go on to step 4.
 4. The mode allows the class: allow.
 5. Otherwise ask.
 
 "Allow" always means the `allow_once` option. If the request offers no `allow_once`, Patchbay asks the user; it never picks `allow_always` on its own. Saved rules change to the same behavior. Today they can fall back to `allow_always`.
+
+The host puts `savedRuleApplies` on each request it shows, so the permission card offers Patchbay's own always-allow button only where a saved rule would apply.
 
 Every automatic answer emits `AutoApproved` with the class and mode (for example "Auto: edit inside the project"). The tool row already shows the "auto" badge.
 

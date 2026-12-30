@@ -1139,6 +1139,8 @@ export interface AcpPermissionRequest {
   sessionId: string;
   toolCall: AcpToolCall;
   options: AcpPermissionOption[];
+  /** Whether a saved always-allow rule can answer this request; missing from older hosts. */
+  savedRuleApplies?: boolean;
 }
 
 /** What the Code agent loads from your Claude Code setup (`~/.claude`, project `.claude/`). */

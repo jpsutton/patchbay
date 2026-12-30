@@ -103,7 +103,7 @@ export function permissionCardView(
     cwd,
     cwdDisplay,
     askReason,
-    showAlwaysRule: !workerGit && allowOnce,
+    showAlwaysRule: !workerGit && allowOnce && request.savedRuleApplies !== false,
     // Never a template / workerGit badge without host enrich (S2).
     templateMatch: host?.templateMatch ?? (unverified ? { ok: false, label: "unverified by Patchbay" } : null),
     commandArgv,

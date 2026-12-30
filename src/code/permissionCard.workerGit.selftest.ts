@@ -161,4 +161,18 @@ function live26HostRequest(extra?: {
   assert(view.cwdDisplay !== "/tmp/forged", "no forged cwd from live call");
 }
 
+{
+  // The Patchbay always-allow button shows only where a saved rule applies (older hosts don't say).
+  const request = (savedRuleApplies?: boolean) =>
+    ({
+      options: [{ kind: "allow_once", optionId: "allow_once", name: "Yes" }],
+      sessionId: "s",
+      toolCall: { toolCallId: "edit-test", kind: "edit" },
+      ...(savedRuleApplies === undefined ? {} : { savedRuleApplies }),
+    }) as unknown as AcpPermissionRequest;
+  assert(permissionCardView(request()).showAlwaysRule, "always rule offered when the host doesn't say");
+  assert(permissionCardView(request(true)).showAlwaysRule, "always rule offered when it applies");
+  assert(!permissionCardView(request(false)).showAlwaysRule, "always rule not offered when it doesn't apply");
+}
+
 console.log("permissionCard.workerGit.selftest: ok");

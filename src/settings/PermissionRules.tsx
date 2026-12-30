@@ -35,7 +35,8 @@ export function PermissionRulesList() {
       <div className="mt-0.5 text-xs text-muted">
         Tool calls these match are approved without asking. Command rules match the command's first words and never
         approve chained (<span className="font-mono">;</span>, <span className="font-mono">&&</span>,{" "}
-        <span className="font-mono">|</span>) or redirected commands.
+        <span className="font-mono">|</span>) or redirected commands. File rules apply inside the project; other and
+        protected paths follow the session's approval mode.
       </div>
       <table className="mt-3 w-full text-xs">
         <thead className="text-left text-muted">

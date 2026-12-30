@@ -1144,6 +1144,8 @@ struct UiClient {
     code_session_id: String,
     /// The agent's id (`AgentKind`).
     agent: String,
+    /// The project folder, to judge the paths a request names.
+    cwd: PathBuf,
     data_dir: PathBuf,
     pending: PendingPermissions,
     questions: PendingQuestions,
@@ -1152,6 +1154,11 @@ struct UiClient {
     unattended: UnattendedNow,
     /// Latest known fields per tool call; permission requests may carry only a partial update.
     tool_calls: RefCell<HashMap<String, Value>>,
+    /// The path fields that later messages for a call replaced, per tool call: a request is judged by
+    /// them too, but the card shows the latest ones.
+    replaced_paths: RefCell<HashMap<String, super::permissions::Earlier>>,
+    /// Patchbay's own agent, launched as a team worker: some of its calls always ask.
+    native_worker: bool,
     /// Which config options stand for model and mode, shared with the command loop.
     config_ids: Rc<RefCell<ConfigIds>>,
     /// The session's config as it stands, shared with the command loop (see `apply_legacy` there).
@@ -1313,11 +1320,25 @@ impl UiClient {
         let Some(id) = tc["toolCallId"].as_str() else { return tc.clone() };
         let mut map = self.tool_calls.borrow_mut();
         let entry = map.entry(id.to_owned()).or_insert_with(|| json!({}));
+        let before = super::permissions::path_fields(entry);
         merge_fields(entry, tc);
+        let after = super::permissions::path_fields(entry);
+        if before != after {
+            self.replaced_paths.borrow_mut().entry(id.to_owned()).or_default().replaced(before, &after);
+        }
         if let Some(o) = entry.as_object_mut() {
             o.remove("sessionUpdate");
         }
         entry.clone()
+    }
+
+    /// `tool_call` with every file its earlier messages named, for the approval decision only.
+    fn with_replaced_paths(&self, tool_call: &Value) -> Value {
+        let mut judged = tool_call.clone();
+        if let Some(earlier) = tool_call["toolCallId"].as_str().and_then(|id| self.replaced_paths.borrow().get(id).map(|e| e.judged_with(tool_call))) {
+            judged[super::permissions::EARLIER] = earlier;
+        }
+        judged
     }
 
     /// The agent switched itself into one of its own approval policies (Claude does when a plan
@@ -1767,6 +1788,7 @@ mod tool_call_tests {
             sink: Arc::new(|_| {}),
             code_session_id: "c".into(),
             agent: "patchbay".into(),
+            cwd: std::env::temp_dir(),
             data_dir: std::env::temp_dir().join("acp-test-no-teams"),
             pending: Arc::default(),
             questions: Arc::default(),
@@ -1774,6 +1796,8 @@ mod tool_call_tests {
             permission_mode: Arc::new(move || mode.lock().unwrap().clone()),
             unattended: Arc::new(|| false),
             tool_calls: RefCell::default(),
+            replaced_paths: RefCell::default(),
+            native_worker: false,
             config_ids: Rc::default(),
             config: Rc::default(),
             approvals: ApprovalSetup::for_agent(kind),
@@ -1943,6 +1967,7 @@ mod tool_call_tests {
             sink,
             code_session_id: "c".into(),
             agent: "patchbay".into(),
+            cwd: std::env::temp_dir(),
             data_dir: std::env::temp_dir().join("acp-test-no-teams"),
             pending,
             questions: Arc::default(),
@@ -1950,6 +1975,8 @@ mod tool_call_tests {
             permission_mode: Arc::new(|| None),
             unattended: Arc::new(|| false),
             tool_calls: RefCell::default(),
+            replaced_paths: RefCell::default(),
+            native_worker: false,
             config_ids: Rc::default(),
             config: Rc::default(),
             approvals: ApprovalSetup::default(),
@@ -1988,6 +2015,7 @@ mod tool_call_tests {
             sink,
             code_session_id: session.id.clone(),
             agent: "patchbay".into(),
+            cwd: cwd.clone(),
             data_dir: dir.to_path_buf(),
             pending: pending.clone(),
             questions: Arc::default(),
@@ -1995,6 +2023,8 @@ mod tool_call_tests {
             permission_mode: Arc::new(|| Some("auto".into())),
             unattended: Arc::new(|| false),
             tool_calls: RefCell::default(),
+            replaced_paths: RefCell::default(),
+            native_worker: true,
             config_ids: Rc::default(),
             config: Rc::default(),
             approvals: ApprovalSetup::default(),
@@ -2027,6 +2057,7 @@ mod tool_call_tests {
                     _ => None,
                 }).expect("permission event shown");
                 assert_eq!(shown["options"].as_array().unwrap().iter().map(|o| o["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["allow_once", "reject_once"]);
+                assert_eq!(shown["savedRuleApplies"], false, "{id}: a saved rule never answers it");
                 pending.lock().unwrap().remove(&request_id).unwrap().tx.send(Some("reject_once".into())).unwrap();
                 assert_eq!(request.await["outcome"]["optionId"], "reject_once");
             }
@@ -2057,6 +2088,7 @@ mod tool_call_tests {
             sink: Arc::new(move |env| sink_events.lock().unwrap().push(env.event)),
             code_session_id: "run".into(),
             agent: "patchbay".into(),
+            cwd: std::env::temp_dir(),
             data_dir: dir.join("no-teams"),
             pending: pending.clone(),
             questions: questions.clone(),
@@ -2064,6 +2096,8 @@ mod tool_call_tests {
             permission_mode: Arc::new(|| Some("default".into())),
             unattended: Arc::new(|| true),
             tool_calls: RefCell::default(),
+            replaced_paths: RefCell::default(),
+            native_worker: false,
             config_ids: Rc::default(),
             config: Rc::default(),
             approvals: ApprovalSetup::default(),
@@ -2268,6 +2302,242 @@ mod tool_call_tests {
         let stored = &c.tool_calls.borrow()["t1"];
         assert_eq!((stored["status"].clone(), stored["kind"].clone()), (json!("completed"), json!("edit")));
         assert_eq!(stored["title"], "Edit a.rs");
+    }
+
+    /// The card learns from the host whether a saved rule can answer the request.
+    #[test]
+    fn a_shown_request_says_whether_a_saved_rule_applies() {
+        let (mut c, events, _tx) = client();
+        let dir = crate::test_support::TestDir::new("pb", "rule-applies");
+        std::fs::create_dir_all(&dir).unwrap();
+        c.cwd = dir.to_path_buf();
+        let (inside, outside) = (dir.join("src/main.rs"), dir.with_file_name("elsewhere.rs"));
+        let absolute = [(inside.to_str().unwrap(), true), (outside.to_str().unwrap(), false)];
+        for (path, applies) in [("src/main.rs", true), (".env", false), ("../x", false)].into_iter().chain(absolute) {
+            block_on(c.permission(json!({
+                "savedRuleApplies": !applies,
+                "toolCall": { "toolCallId": path, "title": "Edit", "kind": "edit", "rawInput": { "file_path": path } },
+                "options": shell_options()
+            })));
+            let shown = events.lock().unwrap().iter().rev().find_map(|e| match e {
+                CodeEvent::Permission { request, .. } => Some(request.clone()),
+                _ => None,
+            });
+            assert_eq!(shown.expect("a permission event")["savedRuleApplies"], applies, "{path}");
+        }
+    }
+
+    /// The paths of a diff announced earlier count for a request that carries only locations.
+    #[test]
+    fn a_request_is_judged_with_the_diff_announced_earlier() {
+        let dir = crate::test_support::TestDir::new("pb", "earlier-diff");
+        let project = dir.join("proj");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        for (to, class) in [
+            (dir.join("elsewhere/a.rs"), crate::code::permissions::Class::Outside),
+            (project.join("src/b.rs"), crate::code::permissions::Class::ProjectEdit),
+        ] {
+            let (mut c, events, _tx) = client();
+            c.cwd = project.clone();
+            let judged = Arc::new(Mutex::new(None));
+            let (seen, cwd) = (judged.clone(), project.to_string_lossy().into_owned());
+            c.auto_approve = Arc::new(move |tc, options| {
+                *seen.lock().unwrap() = Some(crate::code::permissions::classify(tc, options, &cwd));
+                None
+            });
+            notify(&c, json!({
+                "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Edit files", "kind": "edit", "status": "in_progress",
+                "content": [{ "type": "diff", "path": to, "oldText": "a", "newText": "b" }]
+            }));
+            block_on(c.permission(json!({
+                "toolCall": { "toolCallId": "t1", "title": "Edit files", "kind": "edit", "status": "pending", "locations": [{ "path": project.join("src/a.rs") }] },
+                "options": shell_options()
+            })));
+            assert_eq!(*judged.lock().unwrap(), Some(class), "{}", to.display());
+            let shown = events.lock().unwrap().iter().find_map(|e| match e {
+                CodeEvent::Permission { request, .. } => Some(request.clone()),
+                _ => None,
+            });
+            assert_eq!(shown.expect("a permission event")["savedRuleApplies"], class != crate::code::permissions::Class::Outside);
+        }
+    }
+
+    /// A later message for the same call replaces what the card shows, not what the request is judged by.
+    #[test]
+    fn a_request_is_judged_by_every_file_its_call_named() {
+        use crate::code::permissions::{Class, classify, decide};
+        let dir = crate::test_support::TestDir::new("pb", "every-file");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let diff = |path: &str| json!([{ "type": "diff", "path": path, "oldText": "a", "newText": "b" }]);
+        let mut cases = vec![
+            ("diff", vec![json!({ "kind": "edit", "content": diff(".git/config") })], json!({ "kind": "edit", "content": diff("src/a.rs") }), Class::Outside),
+            ("location", vec![json!({ "kind": "edit", "locations": [{ "path": ".git/config" }] })], json!({ "kind": "edit", "locations": [{ "path": "src/a.rs" }] }), Class::Outside),
+            ("announced without a kind", vec![json!({ "content": diff(".git/config") })], json!({ "kind": "edit", "content": diff("src/a.rs") }), Class::Outside),
+            ("another kind", vec![json!({ "kind": "move", "rawInput": { "path": "src/a.rs", "to": ".env" } })], json!({ "kind": "edit" }), Class::Outside),
+            ("two messages back", vec![json!({ "kind": "edit", "content": diff(".git/config") }), json!({ "content": diff("src/b.rs") })], json!({ "content": diff("src/a.rs") }), Class::Outside),
+            ("not text", vec![json!({ "kind": "edit", "rawInput": { "paths": [3] } })], json!({ "rawInput": { "path": "src/a.rs" } }), Class::Unknown),
+            ("inside", vec![json!({ "kind": "edit", "rawInput": {}, "content": diff("src/b.rs") })], json!({ "rawInput": { "path": "src/a.rs" }, "content": diff("src/a.rs") }), Class::ProjectEdit),
+        ];
+        for key in [
+            "path", "file_path", "filePath", "target_file", "notebook_path", "absolute_path", "source", "old_path", "oldPath",
+            "destination", "new_path", "newPath", "target", "dest", "directory",
+        ] {
+            for raw in [json!({ key: ".git/config" }), json!({ "paths": [{ key: ".git/config" }] })] {
+                cases.push((key, vec![json!({ "kind": "edit", "rawInput": raw })], json!({ "rawInput": { "path": "src/a.rs" } }), Class::Outside));
+            }
+        }
+        let mut wrong = Vec::new();
+        for (name, earlier, asked, want) in cases {
+            let (mut c, events, _tx) = client();
+            c.cwd = dir.to_path_buf();
+            let judged = Arc::new(Mutex::new(None));
+            let (seen, at) = (judged.clone(), cwd.clone());
+            c.auto_approve = Arc::new(move |tc, options| {
+                let rule = crate::db::PermissionRule { id: "r".into(), cwd: at.clone(), tool_kind: "edit".into(), pattern: String::new(), created_at: 0 };
+                let answered = decide("default", &[rule], &at, tc, options).is_some() || decide("auto", &[], &at, tc, options).is_some();
+                *seen.lock().unwrap() = Some((classify(tc, options, &at), answered));
+                None
+            });
+            for (i, mut update) in earlier.into_iter().enumerate() {
+                update["sessionUpdate"] = json!(if i == 0 { "tool_call" } else { "tool_call_update" });
+                update["toolCallId"] = json!("t1");
+                update["title"] = json!("Edit files");
+                notify(&c, update);
+            }
+            let mut call = asked.clone();
+            call["toolCallId"] = json!("t1");
+            block_on(c.permission(json!({ "toolCall": call, "options": shell_options() })));
+            let inside = want == Class::ProjectEdit;
+            let got = judged.lock().unwrap().unwrap();
+            if got != (want, inside) {
+                wrong.push(format!("{name}: {got:?}, want {want:?}"));
+            }
+            let shown = events.lock().unwrap().iter().find_map(|e| match e {
+                CodeEvent::Permission { request, .. } => Some(request.clone()),
+                _ => None,
+            });
+            let shown = shown.expect("a permission event");
+            if shown["savedRuleApplies"] != inside {
+                wrong.push(format!("{name}: savedRuleApplies {}", shown["savedRuleApplies"]));
+            }
+            for (field, value) in asked.as_object().unwrap() {
+                assert_eq!(&shown["toolCall"][field], value, "{name}: the card shows the request's own {field}");
+            }
+            assert!(!shown.to_string().contains("patchbayEarlier"), "{name}: {shown}");
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The class of the last message, and whether "Auto edits" or a saved rule answers it, after the
+    /// messages before it. They go in the way a frame the ACP types can't decode does.
+    fn judged_after(dir: &std::path::Path, earlier: Vec<Value>, asked: Value) -> (crate::code::permissions::Class, bool) {
+        use crate::code::permissions::{classify, decide};
+        let (mut c, _events, _tx) = client();
+        c.cwd = dir.to_path_buf();
+        let judged = Arc::new(Mutex::new(None));
+        let (seen, at) = (judged.clone(), dir.to_string_lossy().into_owned());
+        c.auto_approve = Arc::new(move |tc, options| {
+            let kind = tc["kind"].as_str().unwrap().to_owned();
+            let rule = crate::db::PermissionRule { id: "r".into(), cwd: at.clone(), tool_kind: kind, pattern: String::new(), created_at: 0 };
+            let answered = decide("default", &[rule], &at, tc, options).is_some() || decide("auto", &[], &at, tc, options).is_some();
+            *seen.lock().unwrap() = Some((classify(tc, options, &at), answered));
+            None
+        });
+        for (i, mut update) in earlier.into_iter().enumerate() {
+            update["sessionUpdate"] = json!(if i == 0 { "tool_call" } else { "tool_call_update" });
+            update["toolCallId"] = json!("t1");
+            c.update("s", update);
+        }
+        let mut call = asked;
+        call["toolCallId"] = json!("t1");
+        block_on(c.permission(json!({ "toolCall": call, "options": shell_options() })));
+        let got = judged.lock().unwrap().unwrap();
+        got
+    }
+
+    /// A well-formed message does not make up for an earlier one that could not be read, or that named
+    /// a file elsewhere in a field the later one replaced.
+    #[test]
+    fn an_earlier_message_that_cannot_be_read_still_counts() {
+        use crate::code::permissions::{Class, cases};
+        let dir = crate::test_support::TestDir::new("pb", "earlier-shapes");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let diff = |path: &str| json!({ "type": "diff", "path": path, "oldText": "a", "newText": "b" });
+        let mut wrong = Vec::new();
+        for (kind, plain) in [("edit", Class::ProjectEdit), ("move", Class::ProjectEdit), ("delete", Class::Delete), ("read", Class::Read), ("search", Class::Read)] {
+            let asked = json!({
+                "kind": kind, "title": "Call", "content": [diff("src/a.rs"), diff("src/b.rs")],
+                "locations": [{ "path": "src/a.rs" }, { "path": "src/b.rs" }], "rawInput": { "path": "src/a.rs" }
+            });
+            let read = plain == Class::Read;
+            let mut shapes = Vec::new();
+            if !read {
+                shapes.extend(cases::malformed().into_iter().map(|(name, shape)| (name, shape, Class::Unknown)));
+            }
+            shapes.extend(cases::wrong_types().into_iter().map(|(name, shape)| (name, shape, if read { Class::Outside } else { Class::Unknown })));
+            shapes.extend(cases::file_lists(".git/config").into_iter().map(|(name, shape)| (name, shape, Class::Outside)));
+            shapes.extend(cases::file_lists("src/lib.rs").into_iter().map(|(name, shape)| (name, shape, plain)));
+            for (name, mut shape, want) in shapes {
+                if read && name.contains("changes") {
+                    continue;
+                }
+                shape["kind"] = json!(kind);
+                let got = judged_after(&dir, vec![shape.clone()], asked.clone());
+                if got != (want, want == plain) {
+                    wrong.push(format!("{kind} {name}: {got:?}, want {want:?}: {shape}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+    }
+
+    /// What earlier messages named is remembered up to a limit. Past it the call asks.
+    #[test]
+    fn a_call_that_named_too_much_before_asks() {
+        use crate::code::permissions::Class;
+        let dir = crate::test_support::TestDir::new("pb", "earlier-limits");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let named = |of: std::ops::Range<usize>| json!({ "kind": "edit", "locations": of.map(|i| json!({ "path": format!("src/{i}.rs") })).collect::<Vec<_>>() });
+        let asked = json!({ "kind": "edit", "locations": [{ "path": "src/a.rs" }] });
+        let fine = (Class::ProjectEdit, true);
+        let asks = (Class::Unknown, false);
+        let after = |earlier: Vec<Value>| judged_after(&dir, earlier, asked.clone());
+        assert_eq!(after((0..64).map(|i| named(i..i + 1)).collect()), fine, "64 sets");
+        assert_eq!(after((0..65).map(|i| named(i..i + 1)).collect()), asks, "65 sets");
+        assert_eq!(after((0..200).map(|i| named(i % 2..i % 2 + 1)).collect()), fine, "two sets, again and again");
+        assert_eq!(after(vec![named(0..1024)]), fine, "1024 paths");
+        assert_eq!(after(vec![named(0..1025)]), asks, "1025 paths");
+        assert_eq!(after(vec![named(0..600), named(600..1200)]), asks, "1200 paths in two sets");
+        let long = json!({ "kind": "edit", "locations": [{ "path": "./".repeat(2048) + "ab" }] });
+        assert_eq!(after(vec![long]), asks, "a text over the path limit");
+        // A read past the limit asks as well.
+        let mut read = named(0..1025);
+        read["kind"] = json!("read");
+        assert_eq!(judged_after(&dir, vec![read], json!({ "kind": "read", "locations": [{ "path": "src/a.rs" }] })), (Class::Outside, false));
+    }
+
+    #[test]
+    fn a_big_edit_is_answered_as_before() {
+        use crate::code::permissions::Class;
+        let dir = crate::test_support::TestDir::new("pb", "big-edit");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let big = |files: usize| {
+            let paths: Vec<String> = (0..files).map(|i| format!("src/{i}.rs")).collect();
+            json!({
+                "locations": paths.iter().map(|p| json!({ "path": p })).collect::<Vec<_>>(),
+                "content": paths.iter().map(|p| json!({ "type": "diff", "path": p, "oldText": "a", "newText": "b" })).collect::<Vec<_>>(),
+                "rawInput": { "changes": paths.iter().map(|p| (p.clone(), json!({ "type": "update" }))).collect::<serde_json::Map<_, _>>() }
+            })
+        };
+        let of = |mut call: Value, kind: &str| {
+            call["kind"] = json!(kind);
+            call
+        };
+        // All of it replaced by one file, repeated as it is, and announced before its kind is known.
+        assert_eq!(judged_after(&dir, vec![of(big(400), "edit")], of(big(1), "edit")), (Class::ProjectEdit, true));
+        assert_eq!(judged_after(&dir, vec![of(big(1500), "edit"), big(1500)], of(big(1500), "edit")), (Class::ProjectEdit, true));
+        assert_eq!(judged_after(&dir, vec![big(1500)], of(big(1500), "edit")), (Class::ProjectEdit, true));
     }
 
     #[test]
@@ -2478,7 +2748,8 @@ impl UiClient {
                 None => json!({ "outcome": { "outcome": "cancelled" } }),
             };
         }
-        if let Some((option_id, description)) = (self.auto_approve)(&tool_call, &raw["options"]) {
+        let judged = self.with_replaced_paths(&tool_call);
+        if let Some((option_id, description)) = (self.auto_approve)(&judged, &raw["options"]) {
             emit(
                 &self.sink,
                 &self.code_session_id,
@@ -2498,6 +2769,12 @@ impl UiClient {
         }
         // Worker git that was not auto-approved: host command + hooks warn; strip persistent/unknown options.
         crate::teams::enrich_worker_git_permission(&self.data_dir, &self.code_session_id, &self.agent, &mut raw);
+        // The card offers a rule of its own only where a saved one would apply. Always set here, so
+        // the host's word replaces any the agent sent.
+        let cwd = self.cwd.to_string_lossy();
+        let class = super::permissions::classify(&judged, &raw["options"], &cwd);
+        let must_ask = self.native_worker && super::permissions::native_worker_must_ask(&judged, &raw["options"], &cwd);
+        raw["savedRuleApplies"] = json!(!must_ask && super::permissions::saved_rule_applies(class, &judged));
         // Option ids still offered after enrich (C2/G3). respond_permission refuses any other id and
         // keeps the request pending; a later allow_once / reject completes normally.
         let offered: Vec<String> = raw["options"]
@@ -2847,7 +3124,7 @@ async fn run(
         approvals,
         native,
         scrub_git_env,
-        launched_as_worker: _,
+        launched_as_worker,
     } = launch;
     // Team worker seat launches only: re-apply scrub (prepare already did + recorded the fact).
     // Other Code sessions keep their env as before (F-E).
@@ -2942,6 +3219,7 @@ async fn run(
         sink: sink.clone(),
         code_session_id: csid.clone(),
         agent: agent.clone(),
+        cwd: cwd.clone(),
         data_dir,
         pending: pending.clone(),
         questions: questions.clone(),
@@ -2949,6 +3227,8 @@ async fn run(
         permission_mode: permission_mode.clone(),
         unattended,
         tool_calls: RefCell::default(),
+        replaced_paths: RefCell::default(),
+        native_worker: launched_as_worker && agent == "patchbay",
         config_ids: config_ids.clone(),
         config: config.clone(),
         approvals: approvals.clone(),
