@@ -89,7 +89,7 @@ pub enum Class {
     /// A path outside the project, or a protected one inside it. Also a read or search whose paths
     /// can't be read.
     Outside,
-    /// Anything else: MCP tools, unknown kinds, edits that name no path or one that can't be read, moves
+    /// Anything else: MCP tools, unknown kinds, edits that name no file or a path that can't be read, moves
     /// that name one end.
     Unknown,
 }
@@ -160,9 +160,7 @@ pub fn native_worker_must_ask(tool_call: &Value, options: &Value, cwd: &str) -> 
     match classify(tool_call, options, cwd) {
         Class::Decision => false,
         Class::Shell | Class::Network | Class::Outside | Class::Unknown => true,
-        Class::Read => false,
-        // A worker's edit that names its files only in diffs asks too.
-        Class::ProjectEdit | Class::Delete => !paths_of(tool_call).names_file,
+        Class::Read | Class::ProjectEdit | Class::Delete => false,
     }
 }
 
@@ -211,15 +209,18 @@ fn resolve_with(root: &Path, p: &str, canon: &dyn Fn(&Path) -> std::io::Result<P
 }
 
 /// [`resolve_with`] for a path that is absolute already. With `follow` off, what comes after a `..` that
-/// is followed by hand is not looked up again, except for a link to the project folder itself.
+/// is followed by hand is not looked up again, except for a link to the project folder itself. The folder
+/// that holds the link has to be named without links.
 fn resolve_absolute(root: &Path, joined: &Path, follow: bool, canon: &dyn Fn(&Path) -> std::io::Result<PathBuf>) -> Option<PathBuf> {
     use std::path::Component;
+    let is_link = |q: &Path| std::fs::symlink_metadata(q).is_ok_and(|m| m.file_type().is_symlink());
+    // A link to the project folder, in a folder that is itself reached without links.
+    let leads_in = |q: &Path, there: &Path| there == root && is_link(q) && q.parent().is_some_and(|dir| canon(dir).is_ok_and(|real| real == dir));
     // Only "not there" may be followed by hand. Any other failure (Windows' "untrusted mount point" 448
     // on a link to a share is one) is NOT a reason to re-add the rest and call the path inside the
     // project: it cannot be judged. Nor can a link whose target is missing.
     let missing = |q: &Path, e: &std::io::Error| {
-        let is_link = std::fs::symlink_metadata(q).is_ok_and(|m| m.file_type().is_symlink());
-        matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) && !is_link
+        matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) && !is_link(q)
     };
     let comps: Vec<Component> = joined.components().collect();
     // The longest prefix that exists resolves on disk, symlinks and `..` included; the rest
@@ -247,7 +248,7 @@ fn resolve_absolute(root: &Path, joined: &Path, follow: bool, canon: &dyn Fn(&Pa
                             return None;
                         }
                         match canon(&real) {
-                            Ok(there) if follow || there == root => real = there,
+                            Ok(there) if follow || leads_in(&real, &there) => real = there,
                             Ok(_) => {}
                             Err(e) if missing(&real, &e) => {}
                             Err(_) => return None,
@@ -278,8 +279,6 @@ struct Paths {
     uneven: bool,
     /// A field that says which file the call works on has one (see [`NAMING_FIELDS`]).
     names_file: bool,
-    /// A diff has one.
-    in_diff: bool,
 }
 
 impl Paths {
@@ -529,7 +528,6 @@ fn paths_of(tool_call: &Value) -> Paths {
         }
         found.add(place, f.key, f.text);
         found.names_file |= f.names;
-        found.in_diff |= f.key == DIFF;
     }
     let whole = has_target.remove(&0) == Some(true);
     found.uneven = !whole && has_target.values().any(|t| *t) && has_target.values().any(|t| !*t);
@@ -694,8 +692,8 @@ pub fn classify(tool_call: &Value, options: &Value, cwd: &str) -> Class {
     let title = tool_call["title"].as_str().unwrap_or_default().to_ascii_lowercase();
     let kind = tool_call["kind"].as_str().unwrap_or_default();
     let found = paths_of(tool_call);
-    // Only an edit may name its files in diffs alone.
-    let no_file = !(found.names_file || kind == "edit" && found.in_diff);
+    // Diffs are judged, but they don't name the file on their own.
+    let no_file = !found.names_file;
     // What the call named before counts too.
     let earlier = &tool_call[EARLIER];
     let unreadable = found.unreadable || earlier["unreadable"] == true;
@@ -722,8 +720,9 @@ pub fn classify(tool_call: &Value, options: &Value, cwd: &str) -> Class {
                 Class::Read
             }
         }
-        "edit" | "move" | "delete" if no_file || unreadable => Class::Unknown,
+        "edit" | "move" | "delete" if unreadable => Class::Unknown,
         "edit" | "move" | "delete" => match all_inside(cwd, &paths) {
+            Some(true) if no_file => Class::Unknown,
             Some(true) if kind == "move" && !both_ends(cwd, &found) => Class::Unknown,
             // Cursor sends deletes as edits titled "Delete …".
             Some(true) if kind == "delete" || title.starts_with("delete") => Class::Delete,
@@ -1359,6 +1358,8 @@ mod tests {
         symlink(&outside, root.join("src/away")).unwrap();
         std::fs::create_dir_all(d.join("links")).unwrap();
         symlink(root, d.join("links/alias")).unwrap();
+        symlink("..", outside.join("up")).unwrap();
+        let other_case = d.join("missing/../PROJ/src/new.rs").to_string_lossy().into_owned();
         let alias = d.join("links/alias").to_string_lossy().into_owned();
         let mut wrong = Vec::new();
         for cwd in [&cwd, &alias] {
@@ -1370,6 +1371,9 @@ mod tests {
                 ("code/../internals/x", Class::Outside),
                 ("missing/../out/../x", Class::Outside),
                 ("missing/../out/new/../../x", Class::Outside),
+                // The project folder by another name than a link to it.
+                ("missing/../../PROJ/src/a.rs", Class::Outside),
+                ("missing/../../elsewhere/up/proj/src/a.rs", Class::Outside),
                 ("src/new/../main.rs", Class::ProjectEdit),
                 ("missing/../src/main.rs", Class::ProjectEdit),
                 ("missing/../code/new.rs", Class::ProjectEdit),
@@ -1382,6 +1386,10 @@ mod tests {
                     }
                 }
             }
+        }
+        let got = classify(&edit(&other_case), &claude_opts(), &cwd);
+        if got != Class::Outside {
+            wrong.push(format!("{other_case}: {got:?}"));
         }
         // As text this starts from the folder the project was opened as, not from the one it links to.
         let got = classify(&edit("../proj/src/main.rs"), &claude_opts(), &alias);
@@ -1493,16 +1501,11 @@ mod tests {
         call
     }
 
-    /// Calls that are fine as they are: one with diffs, which for an edit are all that names its files, and
-    /// one with locations only.
+    /// Calls that are fine as they are: one with diffs and a location, and one with locations only.
     fn plain_calls(kind: &str) -> [Value; 2] {
         let diff = |path: &str| json!({ "type": "diff", "path": path, "oldText": "a", "newText": "b" });
-        let mut diffs = json!({ "kind": kind, "title": "Call", "content": [diff("src/a.rs"), diff("src/b.rs")] });
-        if kind != "edit" {
-            diffs["locations"] = json!([{ "path": "src/a.rs" }]);
-        }
         [
-            diffs,
+            json!({ "kind": kind, "title": "Call", "content": [diff("src/a.rs"), diff("src/b.rs")], "locations": [{ "path": "src/a.rs" }] }),
             json!({ "kind": kind, "title": "Call", "locations": [{ "path": "src/a.rs" }, { "path": "src/b.rs" }] }),
         ]
     }
@@ -1624,21 +1627,21 @@ mod tests {
     }
 
     #[test]
-    fn diff_only_edit_inside_the_project_is_answered() {
+    fn diff_only_edit_inside_the_project_asks() {
         let (_d, cwd, _) = project();
         let call = diffs_only(&[json!("src/main.rs"), json!(format!("{cwd}/src/new.rs"))]);
-        assert_eq!(decide("auto", &[], &cwd, &call, &claude_opts()), Some(("allow-once".into(), "Auto edits: an edit in the project".into())));
-        assert!(decide("default", &[], &cwd, &call, &claude_opts()).is_none());
+        assert_eq!(classify(&call, &claude_opts(), &cwd), Class::Unknown);
+        assert!(!answered(&cwd, &call), "in Auto edits or by a saved rule");
     }
 
-    /// Only an edit names its files in diffs alone, and not one of Patchbay's own team workers.
+    /// Diffs alone name no file, for no kind and for one of Patchbay's own team workers too.
     #[test]
-    fn only_an_edit_may_name_its_files_in_diffs_alone() {
+    fn no_call_names_its_files_in_diffs_alone() {
         let (_d, cwd, _) = project();
         let call = diffs_only(&[json!("src/a.rs"), json!("src/b.rs")]);
         assert!(native_worker_must_ask(&call, &claude_opts(), &cwd));
         assert!(!native_worker_must_ask(&with(&call, &json!({ "locations": [{ "path": "src/a.rs" }] })), &claude_opts(), &cwd));
-        for kind in ["move", "delete"] {
+        for kind in ["edit", "move", "delete"] {
             let call = with(&call, &json!({ "kind": kind }));
             assert_eq!(classify(&call, &claude_opts(), &cwd), Class::Unknown, "{kind}");
             assert!(!answered(&cwd, &call), "{kind}");
@@ -1699,9 +1702,7 @@ mod tests {
 }
 
 /// Compares this classifier with the one it replaced: the change may only add questions. Everything the
-/// old one asked about still asks, except in two cases: an edit that names its files only in diffs, all of
-/// them inside the project and unprotected (not for Patchbay's own team workers), and a path that goes
-/// through a link to the project folder itself.
+/// old one asked about still asks, except for a path that goes through a link to the project folder itself.
 #[cfg(all(test, unix))]
 mod against_the_old_classifier {
     use super::*;
@@ -1901,6 +1902,7 @@ mod against_the_old_classifier {
             ("../a", "x/l"),
             ("../elsewhere", "out"),
             ("../proj/src", "../elsewhere/back"),
+            ("..", "../elsewhere/up"),
             ("proj", "../alias"),
         ] {
             symlink(target, root.join(link)).unwrap();
@@ -1914,20 +1916,24 @@ mod against_the_old_classifier {
         json!([{ "optionId": "once", "kind": "allow_once" }, { "optionId": "no", "kind": "reject_once" }])
     }
 
-    /// Every place a call can have a path in, with `path` there.
-    fn parts(path: &str) -> Vec<(String, Value)> {
+    /// Every place a call can have a path in, with `path` there: a text, or something that is no path.
+    fn parts(path: &Value) -> Vec<(String, Value)> {
         let mut out = vec![("locations".to_owned(), json!({ "locations": [{ "path": path }] }))];
         for key in PATH_FIELDS {
             out.push((key.to_string(), json!({ "rawInput": { *key: path } })));
             out.push((format!("paths[].{key}"), json!({ "rawInput": { "paths": [{ *key: path }] } })));
             out.push((format!("files[].{key}"), json!({ "rawInput": { "files": [{ *key: path }] } })));
         }
+        let changes = match path.as_str() {
+            Some(path) => json!({ path: { "type": "update" } }),
+            None => json!({ "src/c.rs": path }),
+        };
         out.extend(
             [
                 ("paths", json!({ "rawInput": { "paths": [path] } })),
                 ("files", json!({ "rawInput": { "files": [path] } })),
                 ("paths[].paths", json!({ "rawInput": { "paths": [{ "paths": [path] }] } })),
-                ("changes, key", json!({ "rawInput": { "changes": { path: { "type": "update" } } } })),
+                ("changes, key", json!({ "rawInput": { "changes": changes } })),
                 ("changes, move_path", json!({ "rawInput": { "changes": { "src/c.rs": { "update": { "move_path": path } } } } })),
                 ("changes, list", json!({ "rawInput": { "changes": [{ "path": path }] } })),
                 ("diff", json!({ "content": [{ "type": "diff", "path": path, "newText": "b" }] })),
@@ -1969,7 +1975,6 @@ mod against_the_old_classifier {
     #[derive(Default)]
     struct Seen {
         calls: usize,
-        diff_only: usize,
         linked: usize,
         wrong: Vec<String>,
     }
@@ -1980,17 +1985,10 @@ mod against_the_old_classifier {
         fn check(&mut self, places: &Places, name: &str, call: &Value) {
             self.calls += 1;
             let (cwd, options) = (places.cwd.as_str(), options());
-            let kind = call["kind"].as_str().unwrap();
+            let kind = call["kind"].as_str().unwrap_or_default();
             let rules = [PermissionRule { id: "r".into(), cwd: "*".into(), tool_kind: kind.into(), pattern: String::new(), created_at: 0 }];
             // The call as the old classifier would have to see it to answer it.
             let relinked: Value = serde_json::from_str(&call.to_string().replace("/alias/", "/proj/")).unwrap();
-            let located = |call: &Value| {
-                let mut call = call.clone();
-                let diffs = call["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "diff");
-                let named: Vec<Value> = diffs.map(|d| json!({ "path": d["path"] })).collect();
-                merge(&mut call, &json!({ "locations": named }));
-                call
-            };
             for native in [false, true] {
                 let old_asks = native && old::native_worker_must_ask(call, &options, cwd);
                 let new_asks = native && native_worker_must_ask(call, &options, cwd);
@@ -2002,11 +2000,8 @@ mod against_the_old_classifier {
                     let old_answers = |call: &Value| {
                         !(native && old::native_worker_must_ask(call, &options, cwd)) && old::decide(mode, rules, cwd, call, &options).is_some()
                     };
-                    let diff_only = kind == "edit" && !native && old::paths_of(call).is_empty();
                     if relinked != *call && old_answers(&relinked) {
                         self.linked += 1;
-                    } else if diff_only && old_answers(&located(&relinked)) {
-                        self.diff_only += 1;
                     } else {
                         self.wrong.push(format!("{mode}, rule {}, native {native}, {name}: {call}", !rules.is_empty()));
                     }
@@ -2014,12 +2009,30 @@ mod against_the_old_classifier {
             }
         }
 
+        /// [`Seen::check`] where the two could answer differently.
+        fn compare(&mut self, places: &Places, name: &str, call: &Value) {
+            if Seen::differs(places, call) {
+                self.check(places, name, call);
+            } else {
+                self.calls += 1;
+            }
+        }
+
         /// Whether the two could answer the call differently: with the same class the new one only leaves
-        /// out saved rules.
+        /// out saved rules, and what a worker is asked follows from the class.
         fn differs(places: &Places, call: &Value) -> bool {
             let (cwd, options) = (places.cwd.as_str(), options());
             classify(call, &options, cwd) != old::classify(call, &options, cwd)
-                || native_worker_must_ask(call, &options, cwd) != old::native_worker_must_ask(call, &options, cwd)
+        }
+    }
+
+    const FILE_KINDS: [&str; 6] = ["read", "search", "think", "edit", "move", "delete"];
+    /// The titles that a classifier tells apart for a kind.
+    fn titles(kind: &str) -> &'static [&'static str] {
+        match kind {
+            "read" | "search" | "think" => &["Call", "Web Search: x"],
+            "edit" | "move" => &["Call", "Delete a"],
+            _ => &["Call"],
         }
     }
 
@@ -2043,8 +2056,8 @@ mod against_the_old_classifier {
             around("missing/../alias/.env"),
         ];
         for kind in KINDS {
-            for title in ["Call", "Web Search: x", "Delete a"] {
-                for (name, part) in paths.iter().flat_map(|p| parts(p)).chain(other_parts()) {
+            for title in titles(kind) {
+                for (name, part) in paths.iter().flat_map(|p| parts(&json!(p))).chain(other_parts()) {
                     let mut call = json!({ "kind": kind, "title": title });
                     merge(&mut call, &part);
                     seen.check(&places, &name, &call);
@@ -2052,38 +2065,103 @@ mod against_the_old_classifier {
             }
         }
         // Two parts, with paths inside the project.
-        let (first, second) = (parts("src/a.rs"), parts("src/b.rs"));
-        for kind in KINDS {
-            for title in ["Call", "Delete a"] {
+        let (first, second) = (parts(&json!("src/a.rs")), parts(&json!("src/b.rs")));
+        for kind in FILE_KINDS {
+            for title in titles(kind) {
                 for (i, (a, one)) in first.iter().enumerate() {
                     for (b, two) in second[i..].iter().cloned().chain(other_parts()) {
                         let mut call = json!({ "kind": kind, "title": title });
                         merge(&mut call, one);
                         merge(&mut call, &two);
-                        if Seen::differs(&places, &call) {
-                            seen.check(&places, &format!("{a} + {b}"), &call);
-                        }
+                        seen.compare(&places, &format!("{a} + {b}"), &call);
                     }
                 }
             }
         }
+        // Two parts, one with a path inside the project and one with a path that isn't, or with none.
+        let bad: Vec<_> = [json!("../elsewhere/x"), json!(".env"), json!(3)].iter().flat_map(parts).collect();
+        // For the first one, a part of each sort: which end it is, whether it names the file and the list it is in.
+        let sorts = [
+            "locations", "path", "absolute_path", "source", "oldPath", "destination", "newPath", "directory", "uri", "paths",
+            "paths[].path", "paths[].source", "paths[].destination", "files", "files[].path", "changes, key", "changes, move_path", "diff",
+        ];
+        let first: Vec<_> = first.iter().filter(|(name, _)| sorts.contains(&name.as_str())).collect();
+        assert_eq!(first.len(), sorts.len());
+        for kind in FILE_KINDS {
+            for (a, one) in &first {
+                for (b, two) in &bad {
+                    let mut call = json!({ "kind": kind, "title": "Call" });
+                    merge(&mut call, one);
+                    merge(&mut call, two);
+                    seen.compare(&places, &format!("{a} + {b}"), &call);
+                }
+            }
+        }
+        // Other names for the project folder after a `..`, and file URLs.
+        let more = [
+            "missing/../../PROJ/src/a.rs".to_owned(),
+            around("missing/../PROJ/src/new.rs"),
+            "missing/../../elsewhere/up/proj/src/a.rs".to_owned(),
+            format!("file://{}/src/a.rs", places.cwd),
+            format!("file://{}", around("elsewhere/x")),
+            "file://host/src/a.rs".to_owned(),
+            format!("file://{}/%2e%2e/elsewhere/x", places.cwd),
+        ];
+        for kind in KINDS {
+            for title in titles(kind) {
+                for (name, part) in more.iter().flat_map(|p| parts(&json!(p))) {
+                    let mut call = json!({ "kind": kind, "title": title });
+                    merge(&mut call, &part);
+                    seen.compare(&places, &name, &call);
+                }
+            }
+        }
+        // Kinds that are not the usual ones, or none.
+        for kind in [Some("Edit"), Some("write"), Some(""), None] {
+            for (name, part) in paths[..3].iter().flat_map(|p| parts(&json!(p))).chain(other_parts()) {
+                let mut call = json!({ "title": "Call" });
+                if let Some(kind) = kind {
+                    call["kind"] = json!(kind);
+                }
+                merge(&mut call, &part);
+                seen.check(&places, &name, &call);
+            }
+        }
+        // Several messages for one call: what the earlier ones named is there too.
+        let fine: Vec<_> = [&paths[0], &paths[6]].into_iter().flat_map(|p| parts(&json!(p))).chain(other_parts()).collect();
+        for earlier in [
+            json!({ "unreadable": false, "paths": [around("elsewhere/x")] }),
+            json!({ "unreadable": false, "paths": [".env"] }),
+            json!({ "unreadable": true, "paths": [] }),
+        ] {
+            for kind in KINDS {
+                for title in titles(kind) {
+                    for (name, part) in &fine {
+                        let mut call = json!({ "kind": kind, "title": title, EARLIER: earlier });
+                        merge(&mut call, part);
+                        seen.compare(&places, &format!("{name}, after {earlier}"), &call);
+                    }
+                }
+            }
+        }
+        println!("{} calls compared", seen.calls);
         let wrong = seen.wrong.len();
         seen.wrong.truncate(40);
         assert!(wrong == 0, "{wrong} answered that asked before, of {} calls: {:#?}", seen.calls, seen.wrong);
-        assert!(seen.diff_only > 0 && seen.linked > 0, "both accepted cases are in the table");
+        assert!(seen.linked > 0, "the accepted case is in the table");
     }
 
     #[test]
     fn no_path_that_was_outside_is_inside() {
         let places = places();
         let mut paths: Vec<String> = Vec::new();
-        let names = ["src", "x", "l", "code", "esc", "up", "alias", "missing", "..", "out", "back", ".git", "deep", ".claude", "proj"];
+        let names = ["src", "x", "l", "code", "esc", "up", "alias", "missing", "..", "out", "back", ".git", "deep", ".claude", "proj", "PROJ", "elsewhere"];
         let mut middles = vec![String::new()];
         for a in names {
             middles.push(format!("{a}/"));
             for b in names {
                 middles.push(format!("{a}/{b}/"));
-                for c in ["src", "l", "code", "esc", "up", "alias", "missing", ".."] {
+                for c in ["src", "l", "code", "esc", "up", "alias", "missing", "..", "proj"] {
                     middles.push(format!("{a}/{b}/{c}/"));
                 }
             }
@@ -2094,6 +2172,7 @@ mod against_the_old_classifier {
             }
         }
         paths.extend(["x/l/missing/../../code/../config.toml", "x/l/missing/../../code/../../y", "l/missing/../esc/f.rs"].map(str::to_owned));
+        paths.extend(["missing/../PROJ/src/new.rs", "missing/../elsewhere/up/proj/src/a.rs"].map(|p| places.dir.join(p).to_string_lossy().into_owned()));
         let (mut wrong, mut linked, mut inside) = (Vec::new(), 0, 0);
         for cwd in [&places.cwd, &places.alias] {
             for path in &paths {

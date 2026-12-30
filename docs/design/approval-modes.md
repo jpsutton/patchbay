@@ -36,11 +36,11 @@ What Patchbay never sees, it can't gate. Each agent lists those gaps (see "Per-a
 | Shell | kind `execute`. |
 | Network | kind `fetch`, and web searches as above. |
 | Outside | any path outside the project, or a protected path. Also a `read`, `search` or `think` that can't be read. |
-| Unknown | kind `other`, a missing kind, an `edit`, `move` or `delete` that names no path or can't be read, or a `move` that doesn't name both where it starts and where it ends (two fields for the same end count as one). |
+| Unknown | kind `other`, a missing kind, an `edit`, `move` or `delete` that names no file or can't be read, or a `move` that doesn't name both where it starts and where it ends (two fields for the same end count as one). |
 
 Paths come from `locations[].path`, the `path` of each diff in `content`, and the usual `rawInput` keys (`path`, `paths`, `file_path`, `filePath`, `absolute_path`, `target_file`, `notebook_path`, `source`, `destination`, `old_path`, `new_path`, `oldPath`, `newPath`; for a move also `from`, `to`, `target` and `dest`). `directory` (every file kind), `dest` (every file kind) and `target` (edits and deletes) are judged too, also inside the objects of a `paths` list.
 
-Every path found is judged, but only some fields say which file the call works on: `locations[].path`, the text entries of `paths`, and at the top of `rawInput` the keys `path`, `file_path`, `filePath`, `target_file`, `notebook_path`, `source`, `destination`, `old_path` and `new_path`. For an `edit`, the diffs in `content` do too. A call with none of these names no file, so an edit, move or delete with only `oldPath` and `newPath`, `from` and `to`, `absolute_path` or objects in `paths` is Unknown.
+Every path found is judged, but only some fields say which file the call works on: `locations[].path`, the text entries of `paths`, and at the top of `rawInput` the keys `path`, `file_path`, `filePath`, `target_file`, `notebook_path`, `source`, `destination`, `old_path` and `new_path`. The diffs in `content` don't. A call with none of these names no file, so an edit, move or delete with only diffs, `oldPath` and `newPath`, `from` and `to`, `absolute_path` or objects in `paths` is Unknown, or Outside when one of its paths is.
 
 These fields are judged as well and name no file either, at the top of `rawInput` and inside the objects of its lists:
 
@@ -57,9 +57,9 @@ A call can't be read when:
 - a path is longer than 4096 bytes;
 - for an edit, move or delete also: `content` is not a list, an entry of it has no `type`, a location or diff has an empty path or a diff none, or an entry of `paths` or `changes` names nothing.
 
-A missing or null field is fine, and so is an empty text in a field of `rawInput`. An edit that names its files only in diffs is a Project edit when every diff path is read, inside the project and unprotected, and nothing else in the call is unreadable. A team worker on Patchbay's own agent still asks for such an edit. A move or delete that names its files only in diffs is Unknown.
+A missing or null field is fine, and so is an empty text in a field of `rawInput`. An edit, move or delete that names its files only in diffs asks: it is Outside when a diff path is, and Unknown otherwise.
 
-Each path is judged at every place it can mean, and all of them have to be inside the project and unprotected: resolved against the cwd the way the system does it, following symlinks before `..`; and with `..` removed as text, both as written and with its symlinks followed. A path whose parent doesn't exist yet resolves through its nearest existing ancestor, and what follows a `..` after that is looked up again. Such a path is also judged without following the links after that `..`, except a link to the project folder itself, and both results have to be inside. The project folder itself may be reached through a link. An edit that names no path is Unknown, never Project edit.
+Each path is judged at every place it can mean, and all of them have to be inside the project and unprotected: resolved against the cwd the way the system does it, following symlinks before `..`; and with `..` removed as text, both as written and with its symlinks followed. A path whose parent doesn't exist yet resolves through its nearest existing ancestor, and what follows a `..` after that is looked up again. Such a path is also judged without following the links after that `..`, except a link to the project folder itself, and both results have to be inside. The folder that holds such a link has to be named without links. The project folder itself may be reached through a link. An edit that names no file is never a Project edit.
 
 Protected paths count as Outside even inside the project: `.git/`, `.env` and `.env.*` (but not `.env.example`), and the agents' own config directories (`.claude/`, `.cursor/`, `.grok/`, `.opencode/`, `.kilocode/`).
 
