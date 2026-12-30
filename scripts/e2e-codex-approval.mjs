@@ -12,7 +12,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSy
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 
-const ADAPTER = "@agentclientprotocol/codex-acp@2.2.2";
+const ADAPTER = "@agentclientprotocol/codex-acp@2.12.1";
 const [scratchArg, which, wirePath] = process.argv.slice(2);
 if (!scratchArg || !which) throw new Error("usage: e2e-codex-approval.mjs <scratch-dir> <A|B|C|D|E> [wire-log]");
 const scratch = resolve(scratchArg);

@@ -1,6 +1,7 @@
 //! One prompt: stream a reply, run the tools it asks for, repeat until it stops asking.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use patchbay_llm::{Event, Message, Part, Request, Role, StopReason, SystemBlock, ToolCall, ToolResult, Usage};
 use serde_json::{Value, json};
@@ -16,7 +17,7 @@ use crate::reqlog::ReqTimer;
 use crate::session::{Frozen, Mode, PromptRec, Session, Told, Totals, stamp_of};
 use crate::subagent::notes_part;
 use crate::store::Entry;
-use crate::tools::{Registry, Tool, ToolCtx, ToolOutput, clip_middle};
+use crate::tools::{LiveDatabases, Registry, Tool, ToolCtx, ToolOutput, bool_arg, clip_middle};
 
 /// Longest tool result text kept in the history.
 const MAX_RESULT_CHARS: usize = 100_000;
@@ -326,7 +327,7 @@ async fn fresh_prefix(session: &Arc<Session>, mc: &ModelClient, model_id: &str) 
     let setup = session.claude();
     let registry = registry_for(session).await;
     let model_name = session.host.models().into_iter().find(|m| m.id == model_id).map(|m| m.name).unwrap_or(model_id.to_owned());
-    let extras = prompt::Extras { claude: settings.claude.clone(), skills: &setup.skills, date: None };
+    let extras = prompt::Extras { claude: settings.claude.clone(), skills: &setup.skills, date: None, live: LiveDatabases::new(&session.host.data_dir()) };
     let sections = prompt::sections(crate::claude::home().as_deref(), &session.cwd, &model_name, &settings.instructions, Mode::Default, session.prompts(), &extras);
     let mut system = mc.system_prefix.clone();
     system.extend(prompt::blocks(&sections));
@@ -514,7 +515,7 @@ async fn keepwarm(session: &Arc<Session>, args: &str, cancel: &CancellationToken
     done("end_turn")
 }
 
-pub async fn run_turn(session: Arc<Session>, prompt_blocks: &Value, cancel: CancellationToken) -> Result<TurnResult, String> {
+pub async fn run_turn(session: Arc<Session>, prompt_blocks: &Value, cancel: CancellationToken) -> patchbay_llm::Result<TurnResult> {
     let mut result = run_turn_inner(&session, prompt_blocks, cancel).await;
     // A goal that is still active here was cut short: the check ends it any other way.
     goal::interrupted(&session, match &result {
@@ -533,15 +534,15 @@ pub async fn run_turn(session: Arc<Session>, prompt_blocks: &Value, cancel: Canc
     result
 }
 
-async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: CancellationToken) -> Result<TurnResult, String> {
+async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: CancellationToken) -> patchbay_llm::Result<TurnResult> {
     let session = session.clone();
     let mut parts = blocks_to_parts(prompt_blocks);
     if parts.is_empty() {
-        return Err("the prompt is empty".into());
+        return Err(patchbay_llm::Error::new("the prompt is empty"));
     }
     if let Some(focus) = compact_command(&parts) {
         let model_id = session.state.lock().await.model_id.clone();
-        let mc = session.model_client(&model_id).await?;
+        let mc = session.model_client(&model_id).await.map_err(patchbay_llm::Error::new)?;
         return match compact::compact(&session, &mc, Some(&focus), &cancel).await {
             Ok(()) => Ok(TurnResult { stop_reason: "end_turn", usage: Totals::default(), stop_details: None }),
             Err(e) if e == "cancelled" => Ok(TurnResult { stop_reason: "cancelled", usage: Totals::default(), stop_details: None }),
@@ -570,6 +571,9 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         session.announce_commands();
     }
     let setup = session.claude();
+    if setup.project_hooks_off && !session.hooks_off_noted.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        session.hook_notes(&[claude::PROJECT_HOOKS_OFF.to_owned()]);
+    }
     let mode_now = session.state.lock().await.mode;
     let typed: String = parts.iter().find_map(|p| if let Part::Text(t) = p { Some(t.clone()) } else { None }).unwrap_or_default();
     let mut context: Vec<String> = std::mem::take(&mut *session.start_context.lock().unwrap());
@@ -620,7 +624,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         .unwrap_or_default();
     let user = Message::with_parts(Role::User, parts);
     session.store.append(&Entry::Msg { m: user.clone() });
-    let turn_start = {
+    let mut turn_start = {
         let mut st = session.state.lock().await;
         let idx = st.messages.len();
         session.prompts.lock().unwrap().push(PromptRec {
@@ -656,7 +660,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
             (st.model_id.clone(), st.mode)
         };
         let settings = session.host.settings();
-        let mc = session.model_client(&model_id).await?;
+        let mut mc = session.model_client(&model_id).await.map_err(patchbay_llm::Error::new)?;
         // Checked at the top so every way of going on (tool results, a cut-off reply, a Stop hook)
         // counts. The cap follows the model in use: a plan-guarded one has none unless set.
         let cap = settings.limits.steps(mc.plan_guarded);
@@ -672,13 +676,17 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         // Where the threshold really falls, so a capped large window shows its true tick.
         let shown_percent = compact::effective_percent(mc.context_window, percent, compact_cap).or((percent > 0).then_some(percent));
         let context = session.state.lock().await.context_tokens;
-        if compact::needs(context, mc.context_window, percent, compact_cap)
-            && let Err(e) = compact::compact(&session, &mc, None, &cancel).await
-        {
-            if e == "cancelled" {
-                return Ok(TurnResult { stop_reason: "cancelled", usage: totals, stop_details: None });
+        if compact::needs(context, mc.context_window, percent, compact_cap) {
+            match compact::compact(&session, &mc, None, &cancel).await {
+                // Only the summary is older than what this turn adds from here on.
+                Ok(()) => turn_start = 1,
+                Err(e) if e == "cancelled" => {
+                    return Ok(TurnResult { stop_reason: "cancelled", usage: totals, stop_details: None });
+                }
+                Err(e) => session.text_chunk("agent_thought_chunk", &format!("Could not compact the conversation: {e}\n")),
             }
-            session.text_chunk("agent_thought_chunk", &format!("Could not compact the conversation: {e}\n"));
+            // A compaction can take minutes, long enough for the login token in `mc` to run out.
+            mc = session.model_client(&model_id).await.map_err(patchbay_llm::Error::new)?;
         }
         let mut messages = {
             let mut st = session.state.lock().await;
@@ -745,11 +753,14 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
                     if compact_err == "cancelled" {
                         return Ok(TurnResult { stop_reason: "cancelled", usage: totals, stop_details: None });
                     }
-                    return Err(format!("Context overflow occurred and compaction failed: {compact_err} (original error: {e})"));
+                    return Err(patchbay_llm::Error::new(format!(
+                        "Context overflow occurred and compaction failed: {compact_err} (original error: {e})"
+                    )));
                 }
+                turn_start = 1;
                 continue 'steps;
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(e),
         };
 
         let served = response.served_model(&mc.client.config.model);
@@ -801,8 +812,7 @@ async fn run_turn_inner(session: &Arc<Session>, prompt_blocks: &Value, cancel: C
         let mut calls: Vec<ToolCall> = response.message.tool_calls().cloned().collect();
         let cut_off = cut_off_call(&calls, &response.stop);
         if !response.message.parts.is_empty() {
-            session.store.append(&Entry::Msg { m: response.message.clone() });
-            session.state.lock().await.messages.push(response.message);
+            session.record(response.message).await;
         }
         if calls.is_empty() {
             // A hosted search ran long and the provider paused the reply: go on with it, a few
@@ -1011,9 +1021,7 @@ fn plan_meta(plan: &patchbay_llm::PlanUsage) -> Value {
 
 /// Add a user-role message to the history.
 async fn push_user(session: &Session, parts: Vec<Part>) {
-    let msg = Message::with_parts(Role::User, parts);
-    session.store.append(&Entry::Msg { m: msg.clone() });
-    session.state.lock().await.messages.push(msg);
+    session.record(Message::with_parts(Role::User, parts)).await;
 }
 
 /// Everything the card and the permission request show about a call.
@@ -1133,19 +1141,24 @@ async fn ask(session: &Session, card: &Value, tool: &Arc<dyn Tool>, call: &ToolC
     }
 }
 
-fn finish(session: &Session, card: &Value, status: &str, content: Vec<Value>, raw: Value, meta: Option<Value>) {
+/// `timing` goes into `_meta` of both copies; a call that never ran has none.
+fn finish(session: &Session, card: &Value, status: &str, content: Vec<Value>, raw: Value, meta: Option<Value>, timing: Option<Value>) {
     let mut update = card.clone();
     update["status"] = json!(status);
     update["content"] = json!(content);
     update["rawOutput"] = raw;
     // The stored copy is the whole card; the live update carries the terminal channel's end too.
     let mut stored = update.clone();
-    stored["sessionUpdate"] = json!("tool_call");
-    session.store.append(&Entry::Tool { call: stored });
-    update["sessionUpdate"] = json!("tool_call_update");
     if let Some(m) = meta {
         update["_meta"] = m;
     }
+    if let Some(t) = timing {
+        stored["_meta"]["timing"] = t.clone();
+        update["_meta"]["timing"] = t;
+    }
+    stored["sessionUpdate"] = json!("tool_call");
+    session.store.append(&Entry::Tool { call: stored });
+    update["sessionUpdate"] = json!("tool_call_update");
     session.update(update);
 }
 
@@ -1163,7 +1176,7 @@ async fn run_call(
     cancel: CancellationToken,
 ) -> ToolResult {
     let fail = |session: &Session, text: String| {
-        finish(session, &card, "failed", text_content(&text), json!(text), None);
+        finish(session, &card, "failed", text_content(&text), json!(text), None, None);
         ToolResult::text(&call, text, true)
     };
     if cut_off {
@@ -1207,11 +1220,14 @@ async fn run_call(
         Some("ask") => true,
         _ => tool.needs_permission(&call.arguments, &session),
     }};
+    let mut wait_ms = 0;
     if must_ask {
         // A subagent stuck here is waiting on the user, not on anything of its own.
         let what = card["title"].as_str().unwrap_or(&call.name).lines().next().unwrap_or("").chars().take(80).collect::<String>();
         session.live.block(format!("waiting for the user to approve: {what}"));
+        let asked = Instant::now();
         let verdict = ask(&session, &card, &tool, &call, &cancel).await;
+        wait_ms = asked.elapsed().as_millis() as u64;
         session.live.set(format!("running {}", call.name));
         match verdict {
             Verdict::Allow => {}
@@ -1222,11 +1238,18 @@ async fn run_call(
         }
     }
     let card_id = card["toolCallId"].as_str().unwrap_or(&call.id).to_owned();
-    session.update(json!({"sessionUpdate": "tool_call_update", "toolCallId": card_id, "status": "in_progress"}));
+    let start_ms = cache::now_ms();
+    session.update(json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": card_id,
+        "status": "in_progress",
+        "_meta": {"timing": {"start_ms": start_ms}},
+    }));
     // The user can stop this one call (`patchbay/cancel_tool`) without ending the turn.
     let call_cancel = cancel.child_token();
     session.calls.lock().unwrap().insert(card_id.clone(), call_cancel.clone());
     let ctx = ToolCtx { session: session.clone(), call_id: card_id.clone(), cancel: call_cancel.clone() };
+    let started = Instant::now();
     // Biased: the tool sees the cancel first, so a shell command is killed before we move on.
     let out: ToolOutput = tokio::select! {
         biased;
@@ -1236,11 +1259,15 @@ async fn run_call(
             ToolOutput::error(session.prompts().msg(key, &[]))
         }
     };
+    let run_ms = started.elapsed().as_millis() as u64;
     session.calls.lock().unwrap().remove(&card_id);
+    // Work that goes on in the background outlasts this call, so its time would be wrong.
+    let background = bool_arg(&call.arguments, "run_in_background") || out.meta.as_ref().is_some_and(|m| m["background_shell"].is_object());
+    let timing = (!background).then(|| json!({"start_ms": start_ms, "run_ms": run_ms, "wait_ms": wait_ms}));
     let text = out.text_of();
     let content = if out.ui.is_empty() { text_content(&text) } else { out.ui.clone() };
     let raw = if out.raw.is_null() { json!(card_text(&text)) } else { out.raw.clone() };
-    finish(&session, &card, if out.is_error { "failed" } else { "completed" }, content, raw, out.meta.clone());
+    finish(&session, &card, if out.is_error { "failed" } else { "completed" }, content, raw, out.meta.clone(), timing);
     let mut out = out;
     if setup.has_hooks("PostToolUse") && !cancel.is_cancelled() {
         let mut input = session.hook_input(mode);
@@ -1275,9 +1302,19 @@ fn worker_prompt_floor(session: &Session, tool: &Arc<dyn Tool>, input: &Value) -
     if tool.kind() == "execute" || tool.kind() == "network" { return true; }
     let writing = tool.kind() == "edit";
     if !writing && tool.kind() != "read" { return false; }
+    #[cfg(windows)]
+    if ["file_path", "notebook_path", "path"].iter().filter_map(|key| input[*key].as_str())
+        .any(|p| crate::tools::ambiguous_windows_path(std::path::Path::new(p)))
+    {
+        return true;
+    }
     let root = match session.cwd.canonicalize() { Ok(p) => p, Err(_) => return true };
     for location in tool.locations(input, session) {
         let mut path = std::path::PathBuf::from(&location);
+        #[cfg(windows)]
+        if crate::tools::ambiguous_windows_path(&path) {
+            return true;
+        }
         let mut tail = Vec::new();
         while std::fs::symlink_metadata(&path).is_err() {
             let Some(name) = path.file_name() else { return true };
@@ -1288,10 +1325,16 @@ fn worker_prompt_floor(session: &Session, tool: &Arc<dyn Tool>, input: &Value) -
         let Ok(mut real) = path.canonicalize() else { return true };
         for name in tail.into_iter().rev() { real.push(name); }
         let Ok(rel) = real.strip_prefix(&root) else { return true };
+        #[cfg(windows)]
+        if crate::tools::ambiguous_windows_path(rel) {
+            return true;
+        }
         if writing {
-            let comps: Vec<_> = rel.iter().filter_map(|c| c.to_str()).collect();
+            // A name that is not valid text cannot be compared, so it asks.
+            let Some(comps) = rel.iter().map(|c| c.to_str()).collect::<Option<Vec<_>>>() else { return true };
             if comps.iter().take(comps.len().saturating_sub(1)).any(|c| is_protected_component(c))
                 || (comps.len() == 1 && is_protected_component(comps[0]))
+                || comps.last().is_some_and(|c| is_agent_config(c))
             {
                 return true;
             }
@@ -1300,11 +1343,13 @@ fn worker_prompt_floor(session: &Session, tool: &Arc<dyn Tool>, input: &Value) -
     false
 }
 
+fn is_agent_config(component: &str) -> bool {
+    crate::tools::AGENT_CONFIG.iter().any(|name| crate::tools::same_name(component, name))
+}
+
+/// `config.toml` counts as a folder or at the root, not as a file in a subfolder.
 fn is_protected_component(component: &str) -> bool {
-    [".git", ".codex", ".agents", ".claude", ".mcp.json", ".cursor", ".opencode", "opencode.json", ".gemini"]
-        .iter()
-        .any(|name| component.eq_ignore_ascii_case(name))
-        || component.eq_ignore_ascii_case("config.toml")
+    is_agent_config(component) || crate::tools::same_name(component, "config.toml")
 }
 
 #[cfg(test)]
@@ -1472,6 +1517,46 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn native_worker_names_are_compared_after_case_folding() {
+        let (a, b) = tokio::io::duplex(1024);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let cwd = crate::test_dir::TestDir::new("worker-names");
+        std::fs::create_dir_all(&*cwd).unwrap();
+        let session = Session::new("native-worker-names-test".into(), cwd.to_path_buf(), Arc::new(NativeWorkerHost), peer, "pb-worker-test".into(), Mode::Default);
+        let registry = Registry::builtin(false, false);
+        let write = registry.get("Write").unwrap();
+        let asks = |file: &str| worker_prompt_floor(&session, &write, &json!({"file_path": cwd.join(file), "content": "x"}));
+        for file in [
+            ".mcp.j\u{17f}on", ".cur\u{17f}or/a", "sub/.cur\u{17f}or/a", ".\u{212a}ilocode/a", "con\u{fb01}g.toml", ".g\u{200b}it/hooks/x",
+            // In the shared list, and a listed file in a subfolder.
+            ".grok/a", ".cursorrules", "sub/claude.local.md", "sub/.mcp.json", "sub/.mcp.j\u{17f}on",
+        ] {
+            assert!(asks(file), "{file:?}");
+        }
+        for file in ["caf\u{e9}.md", "stra\u{df}e.rs", "\u{8a2d}\u{5b9a}.md", "sub/config.toml", "src/main.rs"] {
+            assert!(!asks(file), "{file:?}");
+        }
+    }
+
+    /// Not on macOS: its file system refuses such a name.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn native_worker_asks_for_a_name_that_is_not_valid_text() {
+        use std::os::unix::ffi::OsStrExt;
+        let (a, b) = tokio::io::duplex(1024);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let cwd = crate::test_dir::TestDir::new("worker-bytes");
+        let odd = cwd.join(std::ffi::OsStr::from_bytes(b"odd\xff"));
+        std::fs::create_dir_all(&odd).unwrap();
+        // The call names a link: its own text is always valid.
+        std::os::unix::fs::symlink(&odd, cwd.join("link")).unwrap();
+        let session = Session::new("native-worker-bytes-test".into(), cwd.to_path_buf(), Arc::new(NativeWorkerHost), peer, "pb-worker-test".into(), Mode::Default);
+        let registry = Registry::builtin(false, false);
+        let write = registry.get("Write").unwrap();
+        assert!(worker_prompt_floor(&session, &write, &json!({"file_path": cwd.join("link/a.txt"), "content": "x"})));
+    }
+
     /// A host whose provider has a web search of its own.
     struct NativeSearchHost;
 
@@ -1498,6 +1583,36 @@ mod tests {
         async fn model_client(&self, _model_id: &str) -> Result<crate::host::ModelClient, String> { Err("not used".into()) }
         fn data_dir(&self) -> std::path::PathBuf { std::env::temp_dir() }
         fn team_worker(&self) -> bool { true }
+    }
+
+    /// A project that turns hooks off is named to the user once, not with every prompt.
+    #[tokio::test]
+    async fn a_project_that_turns_hooks_off_is_noted_once() {
+        // A turn runs the user's hooks: never the developer's own.
+        assert!(crate::claude::home().unwrap().starts_with(std::env::temp_dir()));
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, mut incoming) = crate::rpc::connect(a, b);
+        let cwd = crate::test_dir::TestDir::new("hooks-off-note");
+        std::fs::create_dir_all(cwd.join(".claude")).unwrap();
+        let session = Session::new("hooks-off-note".into(), cwd.to_path_buf(), Arc::new(NativeWorkerHost), peer, "m".into(), Mode::Default);
+        let mut shown = Vec::new();
+        for text in [r#"{"disableAllHooks": false}"#, r#"{"disableAllHooks": true}"#, r#"{"disableAllHooks": true}"#] {
+            std::fs::write(cwd.join(".claude/settings.json"), text).unwrap();
+            // The host has no model, so the turn ends right after its start.
+            let _ = run_turn(session.clone(), &json!([{"type": "text", "text": "hi"}]), CancellationToken::new()).await;
+            session.text_chunk("agent_message_chunk", "end of turn");
+            let mut notes = 0;
+            while let Some(msg) = incoming.recv().await {
+                let crate::rpc::Incoming::Notification { params, .. } = msg else { continue };
+                let said = params["update"]["content"]["text"].as_str().unwrap_or_default();
+                if said == "end of turn" {
+                    break;
+                }
+                notes += usize::from(said.contains("disableAllHooks"));
+            }
+            shown.push(notes);
+        }
+        assert_eq!(shown, [0, 1, 0]);
     }
 
     #[tokio::test]
@@ -1559,6 +1674,10 @@ mod tests {
         {
             std::os::unix::fs::symlink(&outside, cwd.join("escape")).unwrap();
             calls.push(("Write", json!({"file_path":cwd.join("escape/new"),"content":"x"})));
+        }
+        #[cfg(windows)]
+        for file_path in ["missing./file.txt", "file.txt:summary", "nul.txt", "C:file.txt"] {
+            calls.push(("Write", json!({"file_path":file_path,"content":"x"})));
         }
         let expected_prompts = calls.len();
         for (i, (name, arguments)) in calls.into_iter().enumerate() {
@@ -2054,7 +2173,7 @@ mod tests {
 
         let session = Session::new("overflow-session-2".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
         let prompt = json!([{"type": "text", "text": "task prompt"}]);
-        let err = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap_err();
+        let err = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap_err().to_string();
 
         // The server's words are not kept (pb-20261203-17); the documented code and the status say it.
         assert!(err.contains("context_length_exceeded") && err.contains("HTTP 400") && !err.contains("maximum context length"), "expected overflow error, got: {err}");
@@ -2107,7 +2226,7 @@ mod tests {
 
         let session = Session::new("overflow-session-3".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
         let prompt = json!([{"type": "text", "text": "task prompt"}]);
-        let err = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap_err();
+        let err = run_turn(session.clone(), &prompt, CancellationToken::new()).await.unwrap_err().to_string();
 
         assert!(err.contains("compaction failed"), "expected compaction failure message, got: {err}");
         assert_eq!(request_count.load(Ordering::SeqCst), 2, "must make exactly 2 requests (no loop)");
@@ -2235,6 +2354,77 @@ mod tests {
         assert!(bodies[1].contains("sig-new"), "a second eviction would have dropped it: {}", bodies[1]);
     }
 
+    /// The login token can run out while a compaction runs, so the request after it asks for the
+    /// token again instead of using the one the compaction started with.
+    #[tokio::test]
+    async fn the_request_after_a_compaction_uses_a_fresh_token() {
+        struct RotatingKeyHost {
+            base_url: String,
+            handed_out: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl crate::host::Host for RotatingKeyHost {
+            fn models(&self) -> Vec<crate::host::ModelInfo> {
+                vec![crate::host::ModelInfo { id: "mock-model".into(), name: "Mock".into(), effort: None }]
+            }
+            fn settings(&self) -> crate::host::Settings {
+                Default::default()
+            }
+            async fn model_client(&self, _: &str) -> Result<crate::host::ModelClient, String> {
+                let n = self.handed_out.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let mut cfg = patchbay_llm::Config::new(patchbay_llm::WireFormat::ChatCompletions, &self.base_url, "mock-model");
+                cfg.key = Some(format!("token-{n}"));
+                cfg.max_retries = 0;
+                Ok(crate::host::ModelClient { client: patchbay_llm::Client::new(cfg), system_prefix: Vec::new(), context_window: Some(100_000), auto_compact_percent: None, auto_compact_cap: None, plan_guarded: false, chatgpt: None, on_unauthorized: None })
+            }
+            fn data_dir(&self) -> std::path::PathBuf {
+                std::env::temp_dir()
+            }
+        }
+
+        // The compaction works in the first round and fails in the second; both can take long.
+        for compaction_works in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let log = seen.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let (headers, _) = read_http_request(&mut sock).await;
+                    let auth = headers.lines().find(|l| l.to_ascii_lowercase().starts_with("authorization:")).unwrap_or("").to_string();
+                    let first = {
+                        let mut log = log.lock().unwrap();
+                        log.push(auth);
+                        log.len() == 1
+                    };
+                    if first && !compaction_works {
+                        write_http_response(&mut sock, 500, "text/plain", "").await;
+                    } else {
+                        write_sse_response(&mut sock, "text from the model").await;
+                    }
+                }
+            });
+            let (a, b) = tokio::io::duplex(1 << 16);
+            let (peer, _incoming) = crate::rpc::connect(a, b);
+            let cwd = crate::test_dir::TestDir::new("compact-token");
+            let host = Arc::new(RotatingKeyHost { base_url: format!("http://127.0.0.1:{port}/v1"), handed_out: Default::default() });
+            let session = Session::new("compact-token".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
+            {
+                let mut st = session.state.lock().await;
+                st.messages = vec![Message::user("old"), Message::assistant("older reply")];
+                st.context_tokens = 99_000;
+            }
+            let prompt = json!([{"type": "text", "text": "current prompt"}]);
+            run_turn(session, &prompt, CancellationToken::new()).await.unwrap();
+            server.abort();
+
+            let seen = seen.lock().unwrap().clone();
+            let tokens: Vec<&str> = seen.iter().filter_map(|l| l.rsplit(' ').next()).collect();
+            assert_eq!(tokens.len(), 2, "one compaction and one turn request: {tokens:?}");
+            assert_ne!(tokens[0], tokens[1], "compaction_works={compaction_works}: the turn reused the compaction's token");
+        }
+    }
+
     /// Serve one scripted reply per request: `Some(status)` a bare error, `None` a summary stream.
     /// Returns the port and every request body seen.
     async fn serve_script(script: Vec<Option<u16>>) -> (u16, Arc<std::sync::Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
@@ -2256,7 +2446,7 @@ mod tests {
         (port, bodies, server)
     }
 
-    async fn run_scripted_turn(script: Vec<Option<u16>>, name: &str) -> (Result<TurnResult, String>, Vec<String>) {
+    async fn run_scripted_turn(script: Vec<Option<u16>>, name: &str) -> (patchbay_llm::Result<TurnResult>, Vec<String>) {
         let (port, bodies, server) = serve_script(script).await;
         let (a, b) = tokio::io::duplex(1 << 16);
         let (peer, _incoming) = crate::rpc::connect(a, b);
@@ -2272,6 +2462,132 @@ mod tests {
         (result, seen)
     }
 
+    struct ScriptedSubagentHost {
+        model: MockOverflowHost,
+        data_dir: std::path::PathBuf,
+        image_budget_bytes: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::host::Host for ScriptedSubagentHost {
+        fn models(&self) -> Vec<crate::host::ModelInfo> {
+            crate::host::Host::models(&self.model)
+        }
+
+        fn settings(&self) -> crate::host::Settings {
+            crate::host::Settings {
+                limits: crate::host::Limits {
+                    image_budget_bytes: self.image_budget_bytes,
+                    subagent_max_steps: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }
+
+        async fn model_client(&self, model_id: &str) -> Result<crate::host::ModelClient, String> {
+            crate::host::Host::model_client(&self.model, model_id).await
+        }
+
+        fn data_dir(&self) -> std::path::PathBuf {
+            self.data_dir.clone()
+        }
+    }
+
+    async fn run_scripted_subagent(
+        script: Vec<Option<u16>>,
+        budget: usize,
+        history: Vec<Message>,
+    ) -> (Result<String, String>, Vec<String>, Vec<Message>) {
+        use crate::subagent::{self, Kind, Status, SubAgent};
+        let (port, bodies, server) = serve_script(script).await;
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let cwd = crate::test_dir::TestDir::new("scripted-subagent");
+        let host = Arc::new(ScriptedSubagentHost {
+            model: MockOverflowHost { base_url: format!("http://127.0.0.1:{port}/v1"), window: None, max_steps: None },
+            data_dir: cwd.to_path_buf(),
+            image_budget_bytes: budget,
+        });
+        let parent = Session::new("parent".into(), cwd.to_path_buf(), host, peer, "mock-model".into(), Mode::Default);
+        let child = parent.child(cwd.to_path_buf(), "agent_1:".into(), history, Mode::Default).await;
+        let agent = Arc::new(SubAgent {
+            id: "agent_1".into(),
+            name: None,
+            kind: Kind::General,
+            description: "Inspect the attachments".into(),
+            child,
+            system: Vec::new(),
+            registry: Registry::builtin(false, false),
+            cache_key: None,
+            status: std::sync::Mutex::new(Status::Running),
+            inbox: Default::default(),
+            cancel: Default::default(),
+            worktree: Default::default(),
+            background: Default::default(),
+            run: Default::default(),
+        });
+        let result = subagent::run(&parent, &agent, &CancellationToken::new()).await;
+        server.abort();
+        let seen = bodies.lock().unwrap().clone();
+        let history = agent.child.state.lock().await.messages.clone();
+        (result, seen, history)
+    }
+
+    fn subagent_test_image(data: &str) -> Part {
+        Part::Image { mime: "image/png".into(), data: data.into() }
+    }
+
+    #[tokio::test]
+    async fn subagent_evicts_oldest_image_over_budget() {
+        let history = vec![
+            Message::with_parts(patchbay_llm::Role::User, vec![subagent_test_image("QUJD")]),
+            Message::assistant("Show me the next image."),
+            Message::with_parts(patchbay_llm::Role::User, vec![subagent_test_image("REVG")]),
+        ];
+        let (_, bodies, _) = run_scripted_subagent(vec![None], 4, history).await;
+        assert_eq!(bodies.len(), 1);
+        assert!(!bodies[0].contains("QUJD"), "oldest image was sent");
+        assert!(bodies[0].contains("REVG"), "newest image was omitted");
+    }
+
+    #[tokio::test]
+    async fn subagent_413_retries_without_media_on_its_last_step() {
+        use patchbay_llm::Role::{Assistant, User};
+        let signed = Part::Reasoning { text: "stale thought".into(), signature: Some("stale-signature".into()), opaque: None };
+        let doc = Part::Document { mime: "application/pdf".into(), name: "sample.pdf".into(), data: "UERG".into() };
+        let history = vec![
+            Message::with_parts(User, vec![subagent_test_image("QUJD"), doc]),
+            Message::with_parts(Assistant, vec![signed]),
+            Message::user("Report what you found."),
+        ];
+        let (result, bodies, history) = run_scripted_subagent(vec![Some(413), None], 0, history).await;
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].contains("QUJD"));
+        assert!(!bodies[1].contains("QUJD") && bodies[1].contains("[image omitted: request too large]"));
+        assert!(bodies[1].contains("[document sample.pdf omitted: request too large]"));
+        assert_eq!(result.unwrap(), "summary of earlier work");
+        assert!(history.iter().all(|message| !message.parts.is_empty()));
+        assert!(!history.iter().flat_map(|message| &message.parts).any(|part| matches!(part, Part::Reasoning { .. })));
+    }
+
+    #[tokio::test]
+    async fn subagent_413_without_media_returns_original_error() {
+        let (result, bodies, _) = run_scripted_subagent(vec![Some(413), None], 0, vec![Message::user("Report.")]).await;
+        assert_eq!(bodies.len(), 1);
+        let err = result.unwrap_err();
+        assert!(err.contains("HTTP 413"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn subagent_413_twice_returns_retry_error() {
+        let history = vec![Message::with_parts(patchbay_llm::Role::User, vec![subagent_test_image("QUJD")])];
+        let (result, bodies, _) = run_scripted_subagent(vec![Some(413), Some(413), None], 0, history).await;
+        assert_eq!(bodies.len(), 2);
+        let err = result.unwrap_err();
+        assert!(err.contains("HTTP 413"), "{err}");
+    }
+
     #[tokio::test]
     async fn bare_413_compacts_and_retries_once() {
         let (r, bodies) = run_scripted_turn(vec![Some(413), None, None], "bare-413").await;
@@ -2284,7 +2600,7 @@ mod tests {
     async fn bare_413_after_compaction_fails_without_looping() {
         let (r, bodies) = run_scripted_turn(vec![Some(413), None, Some(413), None, Some(413)], "bare-413-twice").await;
         // Extra scripted steps: a second compaction (guard removed) would be served, not refused.
-        let err = r.unwrap_err();
+        let err = r.unwrap_err().to_string();
         assert!(err.contains("HTTP 413") && !err.contains("compaction failed"), "{err}");
         assert_eq!(bodies.len(), 3, "no fourth request");
     }
@@ -2917,5 +3233,162 @@ mod tests {
         let f = s.frozen.lock().unwrap().clone().expect("frozen at the first request");
         assert_eq!(f.system, first.system);
         let _ = std::fs::remove_file(crate::store::sessions_dir(&std::env::temp_dir()).join(format!("{}.jsonl", s.id)));
+    }
+
+    /// A tool that runs for `TIMED_RUN_MS`, can need approval, and can return `_meta` of its own.
+    #[derive(Default)]
+    struct TimedTool {
+        ask: bool,
+        meta: Option<Value>,
+    }
+
+    const TIMED_RUN_MS: u64 = 60;
+    const APPROVAL_MS: u64 = 1000;
+
+    #[async_trait::async_trait]
+    impl Tool for TimedTool {
+        fn spec(&self) -> patchbay_llm::ToolSpec {
+            patchbay_llm::ToolSpec { name: "Timed".into(), description: "d".into(), parameters: json!({"type": "object"}) }
+        }
+        fn kind(&self) -> &'static str {
+            "other"
+        }
+        fn title(&self, _: &Value) -> String {
+            "t".into()
+        }
+        fn concurrent(&self, _: &Value) -> bool {
+            true
+        }
+        fn needs_permission(&self, _: &Value, _: &Session) -> bool {
+            self.ask
+        }
+        fn meta_in(&self, _: &Value, _: &Session) -> Option<Value> {
+            Some(json!({"card": 1}))
+        }
+        async fn run(&self, _: Value, _: &ToolCtx) -> ToolOutput {
+            tokio::time::sleep(std::time::Duration::from_millis(TIMED_RUN_MS)).await;
+            ToolOutput { meta: self.meta.clone(), ..ToolOutput::text("ok") }
+        }
+    }
+
+    struct DirHost(std::path::PathBuf);
+
+    #[async_trait::async_trait]
+    impl crate::host::Host for DirHost {
+        fn models(&self) -> Vec<crate::host::ModelInfo> {
+            Vec::new()
+        }
+        async fn model_client(&self, _: &str) -> Result<crate::host::ModelClient, String> {
+            Err("not used".into())
+        }
+        fn data_dir(&self) -> std::path::PathBuf {
+            self.0.clone()
+        }
+    }
+
+    /// Runs one step of `Timed` calls, one per entry of `args`, answering each approval with `option`
+    /// after `APPROVAL_MS`. Returns the live updates and what a reload replays from the session file.
+    async fn timed_step(tool: TimedTool, option: &'static str, args: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
+        let dir = crate::test_dir::TestDir::new("tool-timing");
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, mut incoming) = crate::rpc::connect(a, b);
+        let live = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen = live.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = incoming.recv().await {
+                match msg {
+                    crate::rpc::Incoming::Request { reply, .. } => {
+                        tokio::time::sleep(std::time::Duration::from_millis(APPROVAL_MS)).await;
+                        reply.send(Ok(json!({"outcome": {"outcome": "selected", "optionId": option}})));
+                    }
+                    crate::rpc::Incoming::Notification { params, .. } => seen.lock().unwrap().push(params["update"].clone()),
+                }
+            }
+        });
+        let host = Arc::new(DirHost(dir.to_path_buf()));
+        let session = Session::new("tool-timing".into(), dir.to_path_buf(), host, peer, "m".into(), Mode::Default);
+        let mut registry = Registry::builtin(false, false);
+        registry.push(Arc::new(tool));
+        let n = args.len();
+        let calls = args
+            .into_iter()
+            .enumerate()
+            .map(|(i, arguments)| ToolCall { id: format!("c{i}"), name: "Timed".into(), arguments, signature: None })
+            .collect();
+        execute(&session, &registry, calls, None, &CancellationToken::new(), "").await;
+        // The updates pass through the rpc tasks: wait for the last card of each call.
+        let last = |u: &Value| matches!(u["status"].as_str(), Some("completed" | "failed"));
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while live.lock().unwrap().iter().filter(|u| last(u)).count() < n && Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let live = live.lock().unwrap().clone();
+        assert_eq!(live.iter().filter(|u| last(u)).count(), n, "{live:?}");
+        let replayed = session.store.load().iter().flat_map(crate::session::entry_updates).collect();
+        (live, replayed)
+    }
+
+    fn with_status<'a>(updates: &'a [Value], status: &str) -> Vec<&'a Value> {
+        updates.iter().filter(|u| u["status"] == status).collect()
+    }
+
+    /// The run time is on the live card and on the one a reload replays, next to any other `_meta`.
+    #[tokio::test]
+    async fn a_finished_call_carries_its_run_time_live_and_after_a_reload() {
+        let own = json!({"terminal_exit": {"exit_code": 0}});
+        let (live, replayed) = timed_step(TimedTool { meta: Some(own), ..Default::default() }, "allow", vec![json!({})]).await;
+        let started = &with_status(&live, "in_progress")[0]["_meta"]["timing"];
+        assert!(started["start_ms"].as_u64().is_some_and(|ms| ms > 0) && started.get("run_ms").is_none(), "{started}");
+        let done = &with_status(&live, "completed")[0]["_meta"];
+        assert_eq!(done["terminal_exit"]["exit_code"], 0, "the tool's own _meta stays: {done}");
+        assert_eq!(done["timing"]["start_ms"], started["start_ms"]);
+        assert!(done["timing"]["run_ms"].as_u64().unwrap() >= TIMED_RUN_MS, "{done}");
+        assert_eq!(done["timing"]["wait_ms"], 0);
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0]["_meta"], json!({"card": 1, "timing": done["timing"]}));
+    }
+
+    /// Waiting for the user is not run time.
+    #[tokio::test]
+    async fn the_wait_for_an_approval_is_kept_apart_from_the_run_time() {
+        let (live, _) = timed_step(TimedTool { ask: true, ..Default::default() }, "allow", vec![json!({})]).await;
+        let t = &with_status(&live, "completed")[0]["_meta"]["timing"];
+        assert!(t["wait_ms"].as_u64().unwrap() >= APPROVAL_MS, "{t}");
+        assert!((TIMED_RUN_MS..APPROVAL_MS).contains(&t["run_ms"].as_u64().unwrap()), "{t}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_call_carries_no_time() {
+        let (live, replayed) = timed_step(TimedTool { ask: true, ..Default::default() }, "reject", vec![json!({})]).await;
+        assert!(with_status(&live, "in_progress").is_empty(), "{live:?}");
+        for u in [with_status(&live, "failed")[0], &replayed[0]] {
+            assert_eq!(u["_meta"], json!({"card": 1}));
+        }
+    }
+
+    /// Each call of a parallel batch has its own start and length, so the client can see they overlap.
+    #[tokio::test]
+    async fn parallel_calls_carry_overlapping_times() {
+        let (_, replayed) = timed_step(TimedTool::default(), "allow", vec![json!({"n": 1}), json!({"n": 2}), json!({"n": 3})]).await;
+        assert_eq!(replayed.len(), 3);
+        let span = |u: &Value| {
+            let t = &u["_meta"]["timing"];
+            let start = t["start_ms"].as_u64().unwrap();
+            (start, start + t["run_ms"].as_u64().unwrap())
+        };
+        let last_start = replayed.iter().map(|u| span(u).0).max().unwrap();
+        let first_end = replayed.iter().map(|u| span(u).1).min().unwrap();
+        assert!(last_start < first_end, "{replayed:?}");
+    }
+
+    /// Work that goes on in the background outlasts its call, so the call's own length is left out.
+    #[tokio::test]
+    async fn a_call_that_goes_on_in_the_background_carries_no_time() {
+        let moved = TimedTool { meta: Some(json!({"background_shell": {"id": "bash_1"}})), ..Default::default() };
+        for (tool, args) in [(moved, json!({})), (TimedTool::default(), json!({"run_in_background": true}))] {
+            let (live, replayed) = timed_step(tool, "allow", vec![args]).await;
+            assert!(with_status(&live, "completed")[0]["_meta"].get("timing").is_none(), "{live:?}");
+            assert_eq!(replayed[0]["_meta"], json!({"card": 1}));
+        }
     }
 }

@@ -8,6 +8,7 @@ use crate::claude::Skill;
 use crate::host::ClaudeConfig;
 use crate::prompts::Prompts;
 use crate::session::Mode;
+use crate::tools::LiveDatabases;
 
 /// Text the harness injects into the conversation, wrapped so the model can tell it from the user.
 /// Interpolated text (an MCP tool description, an instruction file) cannot close the wrapper:
@@ -28,6 +29,8 @@ pub struct Extras<'a> {
     pub skills: &'a [Skill],
     /// The date the environment shows; `None` = today. A stable prefix pins the session's first.
     pub date: Option<String>,
+    /// The host's live databases, never read as an instruction file.
+    pub live: LiveDatabases,
 }
 
 /// One piece of the system prompt, in the order it is sent.
@@ -66,7 +69,7 @@ pub fn sections(home: Option<&Path>, cwd: &Path, model_name: &str, instructions:
     if !instructions.trim().is_empty() {
         out.push(section("custom_instructions", 1, p.msg("user_instructions", &[("text", instructions.trim())])));
     }
-    for (path, text) in crate::claude::instructions(home, cwd, &extras.claude) {
+    for (path, text) in crate::claude::instructions(home, cwd, &extras.claude, &extras.live) {
         out.push(section(&format!("instructions:{}", path.display()), 1, instruction_text(p, &path, &text)));
     }
     if !extras.skills.is_empty() {
@@ -174,7 +177,7 @@ mod tests {
         for minify in [false, true] {
             let p = Prompts::new(minify);
             // Instruction files off, so the real ~/.claude does not leak into the test.
-            let extras = Extras { claude: ClaudeConfig { instructions: false, ..Default::default() }, skills: &[], date: None };
+            let extras = Extras { claude: ClaudeConfig { instructions: false, ..Default::default() }, skills: &[], date: None, live: LiveDatabases::default() };
             let secs = sections(None, Path::new("/tmp"), "m", "be terse", Mode::Plan, p, &extras);
             let ids: Vec<&str> = secs.iter().map(|s| s.id.as_str()).collect();
             let want: &[&str] = if minify {

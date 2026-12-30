@@ -142,6 +142,8 @@ pub struct Session {
     pub cost_usd: Mutex<Option<f64>>,
     /// What this session loads from the user's Claude Code setup; reloaded with each prompt.
     pub claude: Mutex<Arc<crate::claude::Setup>>,
+    /// The user was told that the project turns its hooks off.
+    pub hooks_off_noted: AtomicBool,
     /// Context the SessionStart hooks gave, for the first prompt.
     pub start_context: Mutex<Vec<String>>,
     /// When the provider's prompt cache was last used (see `cache.rs`).
@@ -249,6 +251,7 @@ impl Session {
             steered: tokio::sync::Notify::new(),
             cost_usd: Mutex::new(None),
             claude: Mutex::default(),
+            hooks_off_noted: AtomicBool::new(false),
             start_context: Mutex::default(),
             cache: Mutex::default(),
             cache_watch: Mutex::default(),
@@ -287,6 +290,25 @@ impl Session {
         turn.abort();
     }
 
+    /// Answer the tool calls a stop left without a result, here and in the transcript. Call before
+    /// anything is added to a history whose turn may have been aborted.
+    pub async fn answer_open_calls(&self) {
+        let mut st = self.state.lock().await;
+        if answer_dangling_calls(&mut st.messages)
+            && let Some(m) = st.messages.last()
+        {
+            self.store.append(&Entry::Msg { m: m.clone() });
+        }
+    }
+
+    /// Add a message to the history and to the transcript. The lock comes first: a turn aborted
+    /// while it waits for it has then written neither, so the two never differ.
+    pub async fn record(&self, m: Message) {
+        let mut st = self.state.lock().await;
+        self.store.append(&Entry::Msg { m: m.clone() });
+        st.messages.push(m);
+    }
+
     /// Take the messages steered in so far, as parts for the next user message: each behind a
     /// note that says it arrived mid-turn. Empty when none came. `close`: the turn ends unless
     /// something came, so stop taking more.
@@ -313,7 +335,7 @@ impl Session {
     /// whether the slash commands changed.
     pub fn reload_claude(&self) -> bool {
         let cfg = self.host.settings().claude;
-        let setup = Arc::new(crate::claude::Setup::load(&cfg, &self.cwd));
+        let setup = Arc::new(crate::claude::Setup::load(&cfg, &self.cwd, &self.host.data_dir()));
         let mut cur = self.claude.lock().unwrap();
         let changed = cur.commands != setup.commands || cur.skills != setup.skills;
         *cur = setup;
@@ -425,6 +447,7 @@ impl Session {
             steered: tokio::sync::Notify::new(),
             cost_usd: Mutex::new(None),
             claude: Mutex::new(self.claude()),
+            hooks_off_noted: AtomicBool::new(false),
             start_context: Mutex::default(),
             cache: Mutex::default(),
             cache_watch: Mutex::default(),
@@ -488,19 +511,22 @@ impl Session {
         }
     }
 
-    /// Resolve a path the model gave against the session's directory. A `\\?\` path the model wrote
-    /// has its `/` read as `\` ([`crate::tools::verbatim_separators`]): as written Windows cannot open
-    /// it, and the guards judge the `\` reading.
+    /// Resolve a model path against the session directory before opening it.
     pub fn resolve(&self, p: &str) -> PathBuf {
-        let p = Path::new(p);
-        let joined = if p.is_absolute() { p.to_path_buf() } else { self.cwd.join(p) };
-        crate::tools::verbatim_separators(&joined).into_owned()
+        crate::tools::normalize_windows_path(&self.joined_path(p)).into_owned()
     }
 
-    /// Show the stored conversation to the client: what `session/load` replays.
+    pub(crate) fn joined_path(&self, p: &str) -> PathBuf {
+        let p = crate::tools::verbatim_separators(Path::new(p));
+        if p.is_absolute() { p.into_owned() } else { self.cwd.join(p) }
+    }
+
+    /// Show the stored conversation to the client: what `session/load` replays. Each update is
+    /// marked, so a window that already read the same turns from the session file can skip it.
     pub fn replay(&self, entries: &[Entry]) {
         for e in &effective(entries) {
-            for u in entry_updates(e) {
+            for mut u in entry_updates(e) {
+                u["_meta"]["sessionLoadReplay"] = json!(true);
                 self.update(u);
             }
         }
@@ -518,7 +544,7 @@ pub(crate) fn entry_updates(e: &Entry) -> Vec<Value> {
     match e {
         Entry::Msg { m } => message_updates(m),
         Entry::Tool { call } => vec![call.clone()],
-        Entry::Compacted { summary } => vec![text_update(
+        Entry::Compacted { summary, .. } => vec![text_update(
             "agent_message_chunk",
             &format!("— Earlier conversation summarized —\n{}", summary.text()),
         )],
@@ -562,6 +588,8 @@ pub struct Restored {
     pub messages: Vec<Message>,
     pub goal: Option<crate::goal::Goal>,
     pub frozen: Option<Frozen>,
+    /// The last message answers calls the transcript leaves open; it is not in the transcript.
+    pub answered: bool,
 }
 
 /// A message the user wrote, as opposed to tool results and compaction summaries.
@@ -589,7 +617,7 @@ pub fn prompts_of(messages: &[Message]) -> Vec<PromptRec> {
 }
 
 pub fn restore(entries: &[Entry]) -> Restored {
-    let mut r = Restored { minify: None, effort: None, cwd: None, model: None, mode: None, messages: Vec::new(), goal: None, frozen: None };
+    let mut r = Restored { minify: None, effort: None, cwd: None, model: None, mode: None, messages: Vec::new(), goal: None, frozen: None, answered: false };
     for e in &effective(entries) {
         match e {
             Entry::Meta { cwd, model, mode, minify, effort } => {
@@ -600,8 +628,9 @@ pub fn restore(entries: &[Entry]) -> Restored {
                 r.mode = Mode::parse(mode);
             }
             Entry::Msg { m } => r.messages.push(m.clone()),
-            Entry::Compacted { summary } => {
+            Entry::Compacted { summary, kept } => {
                 r.messages = vec![summary.clone()];
+                r.messages.extend_from_slice(kept);
             }
             Entry::Goal { goal } => r.goal = goal.clone(),
             Entry::Prefix(f) => r.frozen = Some(f.clone()),
@@ -616,27 +645,45 @@ pub fn restore(entries: &[Entry]) -> Restored {
         g.status = crate::goal::GoalStatus::Paused;
         g.reason = "the session was closed while it ran".into();
     }
-    answer_dangling_calls(&mut r.messages);
+    r.answered = answer_dangling_calls(&mut r.messages);
     r
 }
 
-/// A turn cut off between its tool calls and their results (the app quit or crashed) leaves
-/// calls no message answers, and providers refuse the whole conversation after that. Answer
-/// each with an error, at the front of the next user message as the APIs require.
-fn answer_dangling_calls(messages: &mut Vec<Message>) {
+/// The calls of message `i` that the message after it has no result for.
+fn unanswered(messages: &[Message], i: usize) -> impl Iterator<Item = &patchbay_llm::ToolCall> {
+    let answered: Vec<&str> = messages
+        .get(i + 1)
+        .filter(|m| m.role == Role::User)
+        .map(|m| m.parts.iter().filter_map(|p| if let Part::ToolResult(r) = p { Some(r.call_id.as_str()) } else { None }).collect())
+        .unwrap_or_default();
+    messages[i].tool_calls().filter(move |c| messages[i].role == Role::Assistant && !answered.contains(&c.id.as_str()))
+}
+
+/// How many calls in the history have no result: a provider refuses a request that has any.
+pub fn open_calls(messages: &[Message]) -> usize {
+    (0..messages.len()).map(|i| unanswered(messages, i).count()).sum()
+}
+
+/// For a call whose result was never recorded. It may have run, wholly or in part.
+const INTERRUPTED: &str = "Interrupted: the turn was stopped before this call's result was recorded. The call may have run, in part or in full, so check what it did before you repeat it.";
+/// The same for a call an earlier version left open in the middle of a transcript. The words stay
+/// as they were first sent: signed thinking after it is bound to them.
+const INTERRUPTED_EARLIER: &str = "Interrupted: Patchbay stopped before this call finished.";
+
+/// A turn cut off between its tool calls and their results (it was stopped, or the app quit or
+/// crashed) leaves calls no message answers, and providers refuse the whole conversation after
+/// that. Answer each with an error, at the front of the next user message as the APIs require.
+/// Whether that took a new message at the end. Never call it while a turn runs: its open calls are
+/// still being worked on.
+fn answer_dangling_calls(messages: &mut Vec<Message>) -> bool {
+    drop_unfinished_searches(messages);
+    let open_end = messages.last().is_some_and(|m| m.role == Role::Assistant && m.tool_calls().next().is_some());
     let mut i = 0;
     while i < messages.len() {
         let missing: Vec<Part> = {
-            let answered: Vec<&str> = messages
-                .get(i + 1)
-                .filter(|m| m.role == Role::User)
-                .map(|m| m.parts.iter().filter_map(|p| if let Part::ToolResult(r) = p { Some(r.call_id.as_str()) } else { None }).collect())
-                .unwrap_or_default();
-            messages[i]
-                .tool_calls()
-                .filter(|c| messages[i].role == Role::Assistant && !answered.contains(&c.id.as_str()))
-                .map(|c| Part::ToolResult(patchbay_llm::ToolResult::text(c, "Interrupted: Patchbay stopped before this call finished.", true)))
-                .collect()
+            let earlier = messages.get(i + 1).is_some_and(|m| !m.parts.iter().any(|p| matches!(p, Part::ToolResult(_))));
+            let note = if earlier { INTERRUPTED_EARLIER } else { INTERRUPTED };
+            unanswered(messages, i).map(|c| Part::ToolResult(patchbay_llm::ToolResult::text(c, note, true))).collect()
         };
         if !missing.is_empty() {
             match messages.get_mut(i + 1).filter(|m| m.role == Role::User) {
@@ -649,11 +696,89 @@ fn answer_dangling_calls(messages: &mut Vec<Message>) {
         }
         i += 1;
     }
+    open_end
+}
+
+/// A search the provider runs itself and had paused, in a turn that then ended: its call has no
+/// result in the model's messages up to the next one of the user, and the API refuses half a pair.
+fn drop_unfinished_searches(messages: &mut [Message]) {
+    fn id<'a>(p: &'a Part, kind: &str, key: &str) -> Option<&'a str> {
+        match p {
+            Part::Reasoning { opaque: Some(v), .. } if v["type"] == kind => v[key].as_str(),
+            _ => None,
+        }
+    }
+    for reply in messages.chunk_by_mut(|a, b| a.role == Role::Assistant && b.role == Role::Assistant) {
+        let found: Vec<String> =
+            reply.iter().flat_map(|m| &m.parts).filter_map(|p| id(p, "web_search_tool_result", "tool_use_id").map(str::to_owned)).collect();
+        for m in reply {
+            m.parts.retain(|p| id(p, "server_tool_use", "id").is_none_or(|s| found.iter().any(|f| f == s)));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn file_tools_use_normalized_windows_paths_with_a_verbatim_cwd() {
+        use crate::tools::{Tool, ToolCtx, fs::{Read, Write}};
+
+        let base = crate::test_dir::TestDir::new("verbatim-file-tools");
+        let cwd = base.join("work");
+        std::fs::create_dir_all(cwd.join("notes")).unwrap();
+        let (a, b) = tokio::io::duplex(64);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let host = Arc::new(TestHost { data: base.join("data") });
+        let cwd = cwd.canonicalize().unwrap();
+        let session = Session::new(uuid::Uuid::new_v4().to_string(), cwd.clone(), host, peer, "pb-mock".into(), Mode::Default);
+        let ctx = ToolCtx { session, call_id: "c".into(), cancel: Default::default() };
+
+        let file = format!(r"{}\notes/file.txt", cwd.display());
+        let result = Write.run(json!({"file_path": file, "content": "sample text"}), &ctx).await;
+        assert!(!result.is_error, "{:?}", result.content);
+        assert_eq!(std::fs::read_to_string(cwd.join("notes").join("file.txt")).unwrap(), "sample text");
+
+        let slash_prefix = file.replace('\\', "/");
+        assert!(slash_prefix.starts_with("//?/"));
+        for file in [file.as_str(), slash_prefix.as_str(), "notes/file.txt"] {
+            let args = json!({"file_path": file});
+            assert!(!Read.needs_permission(&args, &ctx.session));
+            let result = Read.run(args, &ctx).await;
+            assert!(!result.is_error, "{:?}", result.content);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn file_tools_refuse_unjudged_windows_write_paths() {
+        use crate::tools::{Tool, ToolCtx, fs::Write};
+
+        let base = crate::test_dir::TestDir::new("windows-write-names");
+        let (a, b) = tokio::io::duplex(64);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let host = Arc::new(TestHost { data: base.join("data") });
+        let session = Session::new(uuid::Uuid::new_v4().to_string(), base.to_path_buf(), host, peer, "pb-mock".into(), Mode::Default);
+        let ctx = ToolCtx { session, call_id: "c".into(), cancel: Default::default() };
+
+        for file in ["missing./file.txt", "file.txt:summary"] {
+            assert!(crate::tools::protected_path(&base.join("data"), &base.join(file)));
+            let result = Write.run(json!({"file_path": file, "content": "sample text"}), &ctx).await;
+            assert!(result.is_error, "{file}");
+            assert!(!base.join("missing").exists());
+            assert!(!base.join("file.txt").exists());
+        }
+
+        let cwd = base.canonicalize().unwrap();
+        for dot in [".", ".."] {
+            let file = format!(r"{}\new-folder/{dot}/file.txt", cwd.display());
+            let result = Write.run(json!({"file_path": file, "content": "sample text"}), &ctx).await;
+            assert!(result.is_error);
+            assert!(!base.join("new-folder").exists());
+        }
+    }
 
     #[test]
     fn restore_answers_calls_a_crash_left_open() {
@@ -692,7 +817,7 @@ mod tests {
             Entry::Meta { cwd: "/p".into(), model: "m".into(), mode: "plan".into(), minify: Some(true), effort: Some(Effort::High) },
             Entry::Msg { m: Message::user("one") },
             Entry::Msg { m: Message::assistant("two") },
-            Entry::Compacted { summary: Message::user("summary") },
+            Entry::Compacted { summary: Message::user("summary"), kept: Vec::new() },
             Entry::Msg { m: Message::user("three") },
         ];
         let r = restore(&entries);
@@ -757,6 +882,34 @@ mod tests {
             assert!(!s.may_read(&cwd.join("link/../stolen.txt")), "symlink + .. escaped the cwd");
             assert!(!s.may_read(&cwd.join("link/secret.txt")));
         }
+    }
+
+    /// Only the stored turns are marked as a replay: a note made while the session loads (a hook's,
+    /// an MCP server that is down) is not in the session file, so a window must not skip it.
+    #[tokio::test]
+    async fn a_replay_is_marked_and_a_note_made_while_loading_is_not() {
+        let base = crate::test_dir::TestDir::new("replay-mark");
+        // Its own notifications come back to it.
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (peer, mut incoming) = crate::rpc::connect(a, b);
+        let host = Arc::new(TestHost { data: base.join("data") });
+        let s = Session::new("replay-mark".into(), base.to_path_buf(), host, peer, "pb-mock".into(), Mode::Default);
+        let call = json!({"sessionUpdate": "tool_call", "toolCallId": "t", "_meta": {"timing": {"run_ms": 1}}});
+        let entries = [Entry::Msg { m: Message::user("hello") }, Entry::Tool { call }];
+        s.replay(&entries);
+        s.hook_notes(&["a hook failed".into()]);
+        let mut sent = Vec::new();
+        while sent.len() < 3 {
+            if let Some(crate::rpc::Incoming::Notification { mut params, .. }) = incoming.recv().await {
+                sent.push(params["update"].take());
+            }
+        }
+        assert_eq!(sent[0]["_meta"]["sessionLoadReplay"], true, "{sent:?}");
+        assert_eq!(sent[1]["_meta"], json!({"timing": {"run_ms": 1}, "sessionLoadReplay": true}), "{sent:?}");
+        assert_eq!(sent[2]["sessionUpdate"], "agent_thought_chunk");
+        assert!(sent[2]["_meta"].is_null(), "{sent:?}");
+        // The page a window reads from the file is the same, without the mark.
+        assert!(entries.iter().flat_map(entry_updates).all(|u| u["_meta"]["sessionLoadReplay"].is_null()));
     }
 
     /// Pb-20261201-06: the file tools refuse Patchbay's own data files, however the path is spelled,
@@ -904,6 +1057,51 @@ mod tests {
         assert_eq!(found, [data.join("agent/sessions/s.jsonl"), cwd.join("doc.pdf"), cwd.join("patchbay.sqlite")], "{out}");
         let out = Grep.run(serde_json::json!({"pattern": "NEEDLE", "path": data.join("patchbay.sqlite-shm")}), &ctx).await.text_of();
         assert_eq!(out, "No matches found", "a database named as the root");
+    }
+
+    /// A database in the data folder may be a link: the files SQLite keeps beside the real one are refused by
+    /// the editing tools too, as are links to a database. An ordinary linked file can still be edited.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_databases_are_not_edited_by_the_tools() {
+        use crate::tools::{Tool, ToolCtx, fs::{Edit, Read, Write}, notebook::NotebookEdit};
+        use std::os::unix::fs::symlink;
+        let base = crate::test_dir::TestDir::new("live-edit");
+        let (cwd, data) = (base.join("work"), base.join("data"));
+        for d in [&cwd, &data] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for f in ["data/patchbay.sqlite", "real.db", "real.db-wal", "real.db-shm", "ordinary.txt"] {
+            std::fs::write(base.join(f), "old").unwrap();
+        }
+        symlink(base.join("real.db"), data.join("teams.db")).unwrap();
+        let mut refused = vec![base.join("real.db"), base.join("real.db-wal"), base.join("real.db-shm")];
+        for (i, target) in ["data/patchbay.sqlite", "real.db", "real.db-wal"].iter().enumerate() {
+            let (soft, hard) = (cwd.join(format!("soft{i}.ipynb")), cwd.join(format!("hard{i}.ipynb")));
+            symlink(base.join(target), &soft).unwrap();
+            std::fs::hard_link(base.join(target), &hard).unwrap();
+            refused.extend([soft, hard]);
+        }
+        let (a, b) = tokio::io::duplex(64);
+        let (peer, _incoming) = crate::rpc::connect(a, b);
+        let host = Arc::new(TestHost { data: data.clone() });
+        let s = Session::new("0b91d1a5-9d5e-4a2b-8c3f-1e2d3c4b5a6d".into(), cwd.clone(), host, peer, "pb-mock".into(), Mode::Default);
+        let ctx = ToolCtx { session: s.clone(), call_id: "c".into(), cancel: Default::default() };
+        for p in &refused {
+            for out in [
+                Write.run(json!({"file_path": p, "content": "new"}), &ctx).await,
+                Edit.run(json!({"file_path": p, "old_string": "old", "new_string": "new"}), &ctx).await,
+                NotebookEdit.run(json!({"notebook_path": p, "cell_id": "0", "new_source": "new"}), &ctx).await,
+            ] {
+                assert!(out.is_error && out.text_of().contains("one of Patchbay's own data files"), "{}: {}", p.display(), out.text_of());
+            }
+        }
+        let link = cwd.join("link.txt");
+        symlink(base.join("ordinary.txt"), &link).unwrap();
+        assert!(!Read.run(json!({"file_path": link}), &ctx).await.is_error);
+        let out = Edit.run(json!({"file_path": link, "old_string": "old", "new_string": "new"}), &ctx).await;
+        assert!(!out.is_error, "{}", out.text_of());
+        assert_eq!(std::fs::read_to_string(base.join("ordinary.txt")).unwrap(), "new");
     }
 
     /// The host a test session runs against: no model is called, only `data_dir`.

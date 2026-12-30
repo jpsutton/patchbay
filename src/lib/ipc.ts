@@ -2,8 +2,8 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import type { Activity } from "./activity";
 import type { UpdateInfo } from "./update";
 import type { SidebarEntry } from "./sidebarLayout";
-import { isDesktopApp, isRemoteApp } from "./platform";
-import type { CodeLive } from "./sessionLive";
+import { isDesktopApp, opensWindows } from "./platform";
+import type { CodeLive, LimitReason } from "./sessionLive";
 
 export type ProviderKind = "openai_chat" | "openai_responses" | "anthropic" | "gemini";
 export type AuthMode =
@@ -552,6 +552,9 @@ export interface LibraryRole {
   updatedAt: number;
 }
 
+/** What picking a role needs. A phone is sent this much of each role and never its text. */
+export type RoleChoice = Omit<LibraryRole, "prompt" | "updatedAt">;
+
 export interface UsageReport {
   chat: { day: string; modelRef: string | null; replies: number; usage: Tokens }[];
   code: { id: string; title: string; cwd: string; modelRef: string | null; agent: AgentId; agentModel: string | null; updatedAt: number; usage: Tokens }[];
@@ -562,6 +565,11 @@ export interface AgentCapabilities {
   loadSession?: boolean;
   promptCapabilities?: { image?: boolean; audio?: boolean; embeddedContext?: boolean };
   mcpCapabilities?: { http?: boolean; sse?: boolean };
+}
+
+export interface ModelSessionUsage {
+  total: number;
+  archived: number;
 }
 
 export interface CodeSession {
@@ -642,7 +650,10 @@ export interface BrowserAccessStatus {
   devices: { id: string; name: string; createdAt: number; lastSeen: number }[];
   pairing: {
     code: string;
-    url: string | null;
+    /** The chosen address, one of `urls` when the pairing started: the device opens it and types the code. */
+    address: string;
+    /** `address` with the pairing secret: what the QR code holds. */
+    url: string;
     /** The QR code, as an SVG data URI. */
     qr: string | null;
     expiresAt: number;
@@ -655,6 +666,9 @@ export interface MeshStatus {
   nodeId: string;
   /** On a phone: its connection to the gateway. */
   phase?: "offline" | "connecting" | "online";
+  /** On a phone: the computer it is connected to, and whether its access is full. */
+  gateway?: string | null;
+  fullAccess?: boolean;
   name: string;
   member: boolean;
   meshId: string | null;
@@ -875,6 +889,8 @@ export type CodeEvent =
   | { type: "approvalGaps"; gaps: string[] }
   | { type: "autoApproved"; toolCallId: string; description: string }
   | { type: "notice"; message: string }
+  /** Patchbay's own: the session's usage limit began, moved or ended. `until` is Unix ms, null when unknown. */
+  | { type: "limited"; limited: boolean; until: number | null; reason?: LimitReason }
   /** Patchbay's own: the turn has had nothing from the agent for the stall limit. Nothing was cancelled. */
   | { type: "stalled"; message: string; quietSecs: number }
   | { type: "update"; update: AcpUpdate }
@@ -992,6 +1008,13 @@ export interface AcpToolCall {
    * call is about, so its card shows the command and not only the id. Display only.
    */
   job?: { id: string; title: string | null; command: string | null };
+  /**
+   * Patchbay's own, from `_meta.timing`: when the tool started (the host's clock), how long it ran
+   * and how long it waited for approval first. Absent when it never ran or runs in the background.
+   */
+  timing?: { startMs: number; runMs: number; waitMs: number };
+  /** Patchbay's own: when this window heard that the tool started, in its own clock. */
+  runningSince?: number;
   /**
    * Patchbay's own: the text a shell command's permission request carried, which says why the
    * agent asked (Cursor: "Not in allowlist: gh, sleep"). Kept apart from `content`, the output.
@@ -1525,7 +1548,10 @@ export const api = {
     contextWindow?: number | null;
     params?: ModelParams;
   }) => invoke<Model>("save_model", { input }),
-  deleteModel: (id: string) => invoke<void>("delete_model", { id }),
+  /** The Code sessions that run on a model, archived ones included in `total`. */
+  modelSessionUsage: (id: string) => invoke<ModelSessionUsage>("model_session_usage", { id }),
+  /** `replacementId` is required when Code sessions run on the model: they move to it first. */
+  deleteModel: (id: string, replacementId?: string) => invoke<void>("delete_model", { id, replacementId: replacementId ?? null }),
   getPreferences: () => invoke<Preferences>("get_preferences"),
   setPreferences: (prefs: Preferences) => invoke<void>("set_preferences", { prefs }),
   webSearchStatus: () =>
@@ -1771,6 +1797,8 @@ export const api = {
   teamRestartMember: (teamId: string, sessionId: string) => invoke<TeamMember>("team_restart_member", { teamId, sessionId }),
   teamArchive: (teamId: string) => invoke<void>("team_archive", { teamId }),
 
+  /** The roles as a picker needs them: the one list a phone can read. */
+  listRoleChoices: () => invoke<RoleChoice[]>("list_library_roles"),
   listLibraryRoles: () => invoke<LibraryRole[]>("list_library_roles"),
   saveLibraryRole: (input: { id?: string; name: string; prompt: string; takeover: boolean; agent: AgentId | null; modelRef: string | null }) =>
     invoke<LibraryRole>("save_library_role", { ...input, id: input.id ?? null }),
@@ -1867,7 +1895,8 @@ export const api = {
   scheduledRunNow: (id: string, digest: string) => invoke<string>("scheduled_run_now", { id, digest }),
   scheduledTakeOver: (runId: string) => invoke<string | null>("scheduled_take_over", { runId }),
   browserAccessSet: (cfg: { enabled?: boolean; listen?: string }) => invoke<BrowserAccessStatus>("browser_access_set", cfg),
-  browserPairStart: () => invoke<BrowserAccessStatus>("browser_pair_start"),
+  /** `url`: the address to pair on, one of the status's `urls`. */
+  browserPairStart: (url: string) => invoke<BrowserAccessStatus>("browser_pair_start", { url }),
   browserPairCancel: () => invoke<BrowserAccessStatus>("browser_pair_cancel"),
   browserPairFinish: (name: string) => invoke<BrowserAccessStatus>("browser_pair_finish", { name }),
   browserDeviceRemove: (id: string) => invoke<BrowserAccessStatus>("browser_device_remove", { id }),
@@ -1917,7 +1946,7 @@ export const api = {
   termClose: (id: string) => invoke<void>("term_close", { id }),
 
   /** Open an additional desktop window of the app. */
-  newWindow: () => (isRemoteApp() ? Promise.resolve() : invoke<void>("new_window").catch(() => {})),
+  newWindow: () => (opensWindows() ? invoke<void>("new_window").catch(() => {}) : Promise.resolve()),
   takePendingDeepLink: () => (isDesktopApp() ? invoke<string | null>("take_pending_deep_link") : Promise.resolve(null)),
 
   writeTextFile: (path: string, contents: string) => invoke<void>("write_text_file", { path, contents }),

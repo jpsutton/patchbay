@@ -1,15 +1,16 @@
 //! Render a private `$GROK_HOME/config.toml` for an external Grok Build from Patchbay's providers.
 //!
 //! API keys never touch this file: each provider key is passed to the child as an env var
-//! (`PATCHBAY_KEY_<n>`) referenced by `env_key` (Bearer) or `env_http_headers` (x-api-key).
+//! (`PATCHBAY_KEY_<hash>`, see `key_var`) referenced by `env_key` (Bearer) or `env_http_headers` (x-api-key).
 
 use std::path::Path;
 
 use anyhow::Result;
+use sha2::{Digest, Sha256};
 use toml::{Table, Value};
 
-use crate::db::{Db, ProviderKind};
-use crate::providers::{self, ANTHROPIC_VERSION};
+use crate::db::{AuthMode, Db, ProviderKind};
+use crate::providers::{self, ANTHROPIC_VERSION, Auth};
 
 pub struct Rendered {
     pub toml: String,
@@ -33,11 +34,19 @@ fn s(v: &str) -> Value {
     Value::String(v.to_owned())
 }
 
+/// The env var that carries a provider's key. Every Grok session reads the same config.toml, and a later launch can
+/// rewrite it, so the name follows what the key is for, not the row's position: a session started before the change
+/// has no variable under the new name.
+fn key_var(provider_id: &str, auth: &AuthMode, base_url: &str) -> String {
+    let hash = Sha256::digest(format!("{provider_id}\n{}\n{base_url}", auth.as_str()).as_bytes());
+    format!("PATCHBAY_KEY_{}", &hex::encode(hash)[..32])
+}
+
 pub fn render(db: &Db, default_model_ref: Option<&str>) -> Result<Rendered> {
     let models = db.list_models()?;
     // A ChatGPT plan sign-in serves only Patchbay's own agent (pb-20261121-04): never exported, so no stale key of
     // its row can stand in for it. An Anthropic profile's token is short-lived and needs headers Grok cannot send.
-    let catalog: Vec<_> = db
+    let mut catalog: Vec<_> = db
         .list_providers()?
         .into_iter()
         .filter(|(p, _)| !matches!(p.auth_mode, crate::db::AuthMode::ChatgptLogin | crate::db::AuthMode::AnthropicProfile))
@@ -45,8 +54,11 @@ pub fn render(db: &Db, default_model_ref: Option<&str>) -> Result<Rendered> {
     if let Some(selected) = default_model_ref.and_then(|id| models.iter().find(|m| m.id == id)) {
         if let Some((provider, _)) = catalog.iter().find(|(p, _)| p.id == selected.provider_id) {
             selected.validate_params(providers::wire_format(&provider.kind))?;
+            providers::check_sign_in_host(Auth::of(&provider.auth_mode), &provider.base_url)?;
         }
     }
+    // Left out, models and all, so no token below is written beside a base URL that may not receive it.
+    catalog.retain(|(p, _)| providers::check_sign_in_host(Auth::of(&p.auth_mode), &p.base_url).is_ok());
     // ACP agents send requests themselves: listing an invalid model would allow a silent fallback.
     let models: Vec<_> = models
         .into_iter()
@@ -136,7 +148,7 @@ pub fn render(db: &Db, default_model_ref: Option<&str>) -> Result<Rendered> {
             _ => providers::load_key(&p.id, inline.as_deref()),
         };
         if let Some(key) = key {
-            let var = format!("PATCHBAY_KEY_{i}");
+            let var = key_var(&p.id, &p.auth_mode, &base_url);
             if p.kind == ProviderKind::Anthropic {
                 t.insert("env_http_headers".into(), table(&[("x-api-key", s(&var))]));
             } else {
@@ -395,11 +407,107 @@ mod tests {
 
         crate::grok_auth::credentials(home.to_str()).await.unwrap();
         let after = super::render(&db, Some("m")).unwrap();
-        assert_eq!(keys(&after), vec![("PATCHBAY_KEY_0".to_owned(), "tok-123".to_owned())]);
+        let var = super::key_var("g", &crate::db::AuthMode::GrokLogin, "https://cli-chat-proxy.grok.com/v1");
+        assert_eq!(keys(&after), vec![(var.clone(), "tok-123".to_owned())]);
         let cfg: toml::Table = toml::from_str(&after.toml).unwrap();
-        assert_eq!(cfg["model_providers"]["p0"]["env_key"].as_str(), Some("PATCHBAY_KEY_0"));
+        assert_eq!(cfg["model_providers"]["p0"]["env_key"].as_str(), Some(var.as_str()));
         assert_eq!(cfg["model_providers"]["p0"]["api_backend"].as_str(), Some("responses"));
         assert_eq!(cfg["model_providers"]["p0"]["base_url"].as_str(), Some("https://cli-chat-proxy.grok.com/v1"));
+
+        // The row's base URL changes (an edit elsewhere arrives by sync) while the token is still remembered: a
+        // session on it is refused, and any other session's config has neither the provider nor the token.
+        let (mut p, _) = db.get_provider("g").unwrap().unwrap();
+        p.base_url = "https://proxy.example/v1".into();
+        db.upsert_provider(&p, None).unwrap();
+        let e = super::render(&db, Some("m")).err().expect("a session on it is refused").to_string();
+        assert!(e.starts_with("A Grok sign-in may only be used with https://cli-chat-proxy.grok.com;"), "{e}");
+        let other = super::render(&db, None).unwrap();
+        assert!(keys(&other).is_empty(), "no token is handed over");
+        assert!(!other.toml.contains("proxy.example") && !other.toml.contains("pb-m\""), "{}", other.toml);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_key_variable_name_depends_on_provider_sign_in_type_and_base_url() {
+        use crate::db::AuthMode;
+        let url = "https://one.example/v1";
+        let name = super::key_var("a", &AuthMode::default(), url);
+        assert_eq!(name, super::key_var("a", &AuthMode::default(), url));
+        assert_ne!(name, super::key_var("b", &AuthMode::default(), url), "provider");
+        assert_ne!(name, super::key_var("a", &AuthMode::GrokLogin, url), "sign-in type");
+        assert_ne!(name, super::key_var("a", &AuthMode::default(), "https://two.example/v1"), "base URL");
+    }
+
+    /// All Grok sessions read one config.toml: a name a running session holds never stands for another base URL.
+    #[test]
+    fn a_key_variable_name_is_never_reused_for_another_base_url() {
+        use std::collections::BTreeMap;
+        let dir = crate::test_support::TestDir::new("pb", "gc-key-names");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite");
+        let db = Db::open(&path).unwrap();
+        let put = |id: &str, kind: ProviderKind, base_url: &str| {
+            db.upsert_provider(
+                &Provider {
+                    id: id.into(), name: id.into(), kind, base_url: base_url.into(), has_key: true, auth_mode: Default::default(),
+                    claude_config_dir: None, grok_home: None, gemini_home: None, anthropic_config_dir: None, anthropic_profile: None,
+                },
+                Some(&format!("key-{id}")),
+            )
+            .unwrap();
+            db.upsert_model(&Model {
+                params_error: None, id: format!("m-{id}"), provider_id: id.into(), model_id: "x".into(), display_name: "x".into(),
+                vision: false, context_window: None, params: ModelParams::default(),
+            })
+            .unwrap();
+        };
+        // Variable name -> base URL it is sent to, for every provider in the file; each one is in the environment.
+        let render = || {
+            let r = super::render(&db, None).unwrap();
+            let cfg: toml::Table = toml::from_str(&r.toml).unwrap();
+            let vars: BTreeMap<String, String> = cfg["model_providers"]
+                .as_table()
+                .unwrap()
+                .values()
+                .map(|t| {
+                    let var = t.get("env_key").or_else(|| t.get("env_http_headers").map(|h| &h["x-api-key"])).unwrap();
+                    (var.as_str().unwrap().to_owned(), t["base_url"].as_str().unwrap().to_owned())
+                })
+                .collect();
+            for v in vars.keys() {
+                assert!(r.env.iter().any(|(k, _)| k == v), "{v} is set for the session");
+                assert!(v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'), "{v}");
+            }
+            vars
+        };
+        let same_use = |old: &BTreeMap<String, String>, new: &BTreeMap<String, String>| {
+            for (var, url) in old {
+                assert!(new.get(var).is_none_or(|u| u == url), "{var} was for {url}, now for {:?}", new.get(var));
+            }
+        };
+        put("m1", ProviderKind::OpenaiChat, "https://one.example/v1");
+        put("m2", ProviderKind::Anthropic, "https://two.example/v1");
+        let first = render();
+        assert_eq!(first.len(), 2);
+        assert_eq!(render(), first, "unchanged rows keep their names");
+
+        // A row before the others (the list is in order of creation).
+        put("m0", ProviderKind::OpenaiChat, "https://zero.example/v1");
+        rusqlite::Connection::open(&path).unwrap().execute("UPDATE providers SET created_at = 0 WHERE id = 'm0'", []).unwrap();
+        assert_eq!(db.list_providers().unwrap()[0].0.id, "m0");
+        let added = render();
+        assert_eq!(added.len(), 3);
+        same_use(&first, &added);
+        assert!(first.keys().all(|v| added.contains_key(v)), "the older rows keep their names");
+
+        // One row's base URL changes: its old name is gone.
+        put("m1", ProviderKind::OpenaiChat, "https://moved.example/v1");
+        let moved = render();
+        assert_eq!(moved.len(), 3);
+        same_use(&added, &moved);
+        assert!(!moved.values().any(|u| u == "https://one.example/v1"));
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

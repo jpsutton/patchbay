@@ -75,6 +75,12 @@ addresses one session by id. The MCP child uses a short-lived request to a loopb
 by the Patchbay process. A per-session random token and the source session id accompany that
 request; Patchbay checks that the source session is hosted on the sending member.
 
+Each list row also includes `usageLimit` for local and remote sessions, including stopped agents.
+It is null when no current limit is known. A known limit includes `until` (Unix milliseconds) and
+`untilLocal` (ISO 8601 with the caller's local UTC offset). Both times are null when the host
+reports a limit without a reset time. The desktop and phone show the reset in the viewer's local
+time and give waiting questions and approvals priority.
+
 The host routes a message to the target session's current host through the mesh. The receiving
 host starts an idle agent and sends the message as an attributed prompt. A busy agent takes it like a
 user's mid-turn message: steered into the running turn when the agent supports steering, else
@@ -84,7 +90,7 @@ boundary, so every admitted member can send messages to every unarchived session
 
 The messaging MCP is assembled after ACP `initialize`, with `PATCHBAY_MESSAGE_STEERING` set from
 whether that agent steers (ACP `_meta.steering.supported` or Grok interject). Steering agents keep
-only the two tools above; peer mail joins the running turn as usual. Agents that cannot steer also
+only the tools above; peer mail joins the running turn as usual. Agents that cannot steer also
 get `list_queued_agent_messages` and `accept_queued_agent_message`: the tool descriptions tell them
 to accept a waiting peer message as a mid-turn tool result so it does not wait for turn end (and is
 removed from the next-turn queue). User-queued composer prompts are not listed.
@@ -92,8 +98,42 @@ removed from the next-turn queue). User-queued composer prompts are not listed.
 To stop overnight ping-pong, the bridge rate-limits each session (20 / 10 minutes) and each
 source→target pair (25 / hour). The receiving host collapses an identical body from the same
 source within 10 minutes as `delivery: "duplicate"` without re-prompting. Tool results and the
-injected prompt say that `sent` / `steered` / `queued` / `duplicate` all mean accepted — agents
-must not resend because delivery was queued.
+injected prompt say that `sent` / `steered` / `queued` / `held` / `duplicate` all mean accepted — agents
+must not resend because delivery was queued or held.
+
+### Messages to a session at its usage limit
+
+A message to a session whose limit resets within 7 days is held on the session's host and answered with
+`delivery: "held"`, `heldUntil` (Unix milliseconds) and `heldUntilLocal`; no agent is started for it. The
+code is `usage_reset.rs` (what happens) and `held.rs` (the `held_messages` table and the start slots). People's
+own prompts are refused as before, and stay in the composer. With no known reset, or one further away, a
+message is treated as if holding did not exist.
+
+- **Release.** Every 30 s `reset_tick` asks `session_limit` again, counting a reset less than a minute old as
+  not yet reset, so a reset that moves needs no bookkeeping. It starts at most one session per plan account
+  a minute (per agent type without an account); the first start of a new queue comes 0-59 s later, by node
+  id. The same slots pace "Continue after reset", whose prompt goes before the messages of its session. A
+  session's messages go oldest first, one turn each, and only while it is idle and not in a scheduled run.
+- **Authority.** A row holds ids, the text and times. A release runs `check_delivery` and
+  `start_and_prompt`, the same as a message sent now, and also requires the sender's computer to still be a
+  mesh member. The agent starts under the approval mode saved at that moment.
+- **Once.** A row goes `held -> delivering -> delivered`, or ends `dropped` or `cancelled`; its id is the
+  prompt id. The agent loop emits `userPrompt` before it sends the prompt, and that event marks the row
+  `delivered`. At startup `delivering` goes back to `held`: it was never sent. The text is cleared when a
+  row ends, and the row is deleted 7 days later.
+- **Limits.** 20 waiting messages per session and 5 per sender in it; an identical one is a `duplicate`. A
+  message expires 24 h after the reset it was accepted for. A release that fails is tried again after 1, 5,
+  15 and 30 minutes, then dropped.
+- **Hitting the limit again.** When a turn ends on a usage limit (the provider's or Patchbay's own stop)
+  before any tool call, its messages are held again, 3 times at most, unless the session continues by
+  itself. The sender's `turn_failure_notice` gives the reset in `rewakeAt`.
+- **Dropping.** Archiving, deleting or moving the session, expiry and a failed release drop the messages,
+  and each sender gets one notice naming its message ids. An archive from another computer sends
+  `archiving: true` with `code.stop`; what it misses, the next tick finds. A plain stop keeps the messages.
+  Patchbay's own notices are held like any message, but nobody is told when one is dropped.
+- **Cancelling.** `cancel_held_agent_message` (`targetSessionId`, `messageId`) withdraws a message until its
+  release begins. The host (`code.held_cancel`) compares the row with the calling computer as the mesh
+  authenticated it, and with the session that computer names.
 
 ### Sending a file
 
@@ -115,6 +155,27 @@ tool-call timeout. The code is `src-tauri/src/file_transfer.rs`.
 - **Notice.** On success the target agent gets an attributed message naming the saved path. On failure the
   sending agent gets a message from the target session. Each transfer also counts against the send budgets.
 - **Limits.** One regular file, at most 1 GiB. The name is reduced to `A-Z a-z 0-9 . - _`.
+
+### Renaming its own session
+
+`rename_agent_session` (`title`) gives the calling session a new title. There is no session id argument: the
+bridge takes the session from the caller's token, on the computer that hosts it.
+- **Typed titles stay.** A title stored as typed is refused, in the same database statement as the write, so a
+  person's rename at that moment wins. That covers every title Patchbay stores as typed: a person's, a role's
+  (`Role: project - date`), a scheduled run's, a fork's, a dispatched team worker's, an imported Claude Code
+  session's, and one passed to `create_agent_session`.
+- **The new title is automatic.** A person can rename it and Auto-retitle still works. Patchbay's own title call
+  after the first and third turns skips the session, as it does for an agent that names its sessions, also when
+  the call was already running: its check and write, and the rename's write and flag, each hold one lock. The flag
+  is in memory on the computer that runs the session, so it is lost when the app restarts or the session moves to
+  another computer. A title that the agent program itself reports (`session_info_update`) still
+  replaces it, like any other automatic title.
+- **Cleaning.** The characters `roles::blank_in_title` lists become spaces: control characters, line and paragraph
+  separators, zero-width, text-direction and tag characters, fillers that show as a blank, and variation selectors
+  (an emoji that uses one may show in its plain form). Then forged tags are defanged and the title is cut after 80
+  characters. A title with nothing left is refused.
+- **Callers.** As for archiving: an unattended scheduled run and an active team member are refused, and each
+  rename uses the caller's message budget. Phone and mesh callers have no such tool.
 
 ### Archiving sessions
 
@@ -206,7 +267,7 @@ Models are the one place where agent identity shows in the logic. Patchbay's age
 
 ### Grok Build on a Grok login
 
-Grok Build runs on Patchbay's models, and a provider can use a Grok login (`harness.md`). Grok attaches no session credential to a custom model's provider (checked on `grok` 1.0.60: a proxy-backed `[model_providers]` entry with no key answers 401 "no auth context"), so the login's access token goes to the child in the same way a stored key does: `PATCHBAY_KEY_<n>` in its environment, named by `env_key` in the generated `config.toml`. The token is read at launch, after `code_start_local` has refreshed it (`grok_auth::credentials`; the launch itself is not async), so it is good for what is left of its lifetime, about six hours. A session that outlives it gets 401s from the proxy until the agent restarts (open the session again or restart it). Providers on API keys are unaffected.
+Grok Build runs on Patchbay's models, and a provider can use a Grok login (`harness.md`). Grok attaches no session credential to a custom model's provider (checked on `grok` 1.0.60: a proxy-backed `[model_providers]` entry with no key answers 401 "no auth context"), so the login's access token goes to the child in the same way a stored key does: `PATCHBAY_KEY_<hash>` (named from the provider's id, auth mode and base URL) in its environment, named by `env_key` in the generated `config.toml`. The token is read at launch, after `code_start_local` has refreshed it (`grok_auth::credentials`; the launch itself is not async), so it is good for what is left of its lifetime, about six hours. A session that outlives it gets 401s from the proxy until the agent restarts (open the session again or restart it). Providers on API keys are unaffected.
 
 The seat's weekly usage works for Grok Build sessions as it does for Patchbay's agent (`plan_account`): a report is requested after Grok's status updates and finished turns and while a turn runs, and "Stop at plan limit" applies.
 
@@ -249,7 +310,7 @@ The main loop then accepts `AgentCmd::Authenticate` and runs ACP `authenticate` 
 
 ### Terminal sign-in
 
-ACP's unstable `AuthMethodTerminal` (agent-client-protocol-schema 0.11.4) is a method the client carries out: it runs the agent's binary with the method's extra `args` and `env` in an interactive terminal, so the user signs in through the agent's own TUI. Agents offer such methods only to clients that say they can run them. Patchbay sends both forms of that capability in `initialize`: `clientCapabilities.auth.terminal = true` (ACP) and `clientCapabilities._meta["terminal-auth"] = true` (the older convention). Claude's adapter (claude-agent-acp 0.93) then offers `claude-ai-login` and `console-login`, `type: "terminal"`, with `args` such as `["--cli", "auth", "login", "--claudeai"]`. Before this, Patchbay sent neither form, so Claude Code advertised no methods and Patchbay fell back to its "Run `claude` … /login" hint.
+ACP's unstable `AuthMethodTerminal` (agent-client-protocol-schema 0.11.4) is a method the client carries out: it runs the agent's binary with the method's extra `args` and `env` in an interactive terminal, so the user signs in through the agent's own TUI. Agents offer such methods only to clients that say they can run them. Patchbay sends both forms of that capability in `initialize`: `clientCapabilities.auth.terminal = true` (ACP) and `clientCapabilities._meta["terminal-auth"] = true` (the older convention). Claude's adapter (claude-agent-acp 0.119) then offers `claude-ai-login` and `console-login`, `type: "terminal"`, with `args` such as `["--cli", "auth", "login", "--claudeai"]`. Over SSH or with `NO_BROWSER` set, `claude-login` (`["--cli"]`) takes the place of `claude-ai-login`. Before this, Patchbay sent neither form, so Claude Code advertised no methods and Patchbay fell back to its "Run `claude` … /login" hint.
 
 How Patchbay runs a terminal method:
 
@@ -259,6 +320,7 @@ How Patchbay runs a terminal method:
   - The agent's launch environment applies, plus the method's `env`. A method id that isn't an advertised terminal method is refused.
 - The command runs in a PTY in the session's folder, on the computer that runs the agent, through `TerminalManager::open_program`.
 - When it exits 0, the card restarts the agent (`startAgent`), as its Cancel button does. A fresh process reads the new login, and the restart resumes the session (`session/load`) when the sign-in was mid-session. Patchbay doesn't call ACP `authenticate` after a terminal sign-in, because the spec doesn't ask for it and Claude's adapter rejects it for these methods. A non-zero exit shows the exit code on the card, and Back returns to the method list.
+- Claude's `claude-login` method opens its TUI, which stays open after `/login`, so no exit comes. For Claude Code the card therefore also reads the sign-in terminal's screen for the line "Login successful" (`signInSuccess.ts`). A command that shows it gets 1.5 s to exit by itself; then the card restarts the agent as for exit 0, once per terminal. The line is only a cue to restart: the new agent process checks the login and sends `authRequired` again if there is none. Patchbay doesn't watch the stored credentials instead: on macOS that needs more Keychain reads, which can raise a dialog, and `.claude.json` is shared by every Claude process and need not change when the same account signs in again.
 
 ### UI
 
@@ -285,7 +347,7 @@ Tests in `acp.rs` drive a fake Python ACP agent:
 - Grok: `_meta.rules` on `session/new` / `session/load`.
 - Claude Code: `_meta.systemPrompt.append`. The adapter merges it into the `claude_code` preset prompt.
 - Antigravity: `_meta.antigravity.systemPrompt.append`, which the server advertises in `initialize` (`agentCapabilities._meta.antigravity.systemPrompt`).
-- Codex: `CODEX_CONFIG={"developer_instructions": …}`. The adapter merges `CODEX_CONFIG` into every thread's config. Not yet checked against a real turn.
+- Codex: `CODEX_CONFIG={"developer_instructions": …}`, beside the starting mode's approval and sandbox settings (see [approval-modes.md](approval-modes.md)). The adapter merges `CODEX_CONFIG` into every thread's config. `developer_instructions` is set only when there are custom instructions, team rules or question cards, because it replaces the value in the user's own `config.toml`; it then also tells Codex not to use `request_user_input_async`. Not yet checked against a real turn.
 - OpenCode, Cursor, Kilo: no way in today. Settings says so. ACP has a `systemPrompt` RFD (Claude's adapter advertises `sessionCapabilities.systemPrompt`), but `agent-client-protocol` 0.10.4 has no field for it yet.
 
 ## Messages sent mid-turn (2026-10-20)
@@ -294,8 +356,8 @@ The composer stays open while the agent works. `acp::run` keeps one turn at a ti
 
 | Agent | Overlapping `session/prompt` |
 |---|---|
-| Claude Code (claude-agent-acp 0.93.0) | queued until the turn ends |
-| Codex (codex-acp 2.2.2) | joins the running turn, but the first request likely never gets an answer |
+| Claude Code (claude-agent-acp 0.119.2) | queued until the turn ends |
+| Codex (codex-acp 2.12.1, read from its code) | queued until the turn ends (2.2.2 joined the running turn) |
 | Grok Build | queued by default |
 | OpenCode 2.1.1 | refused (-32603) |
 | Kilo 7.8.15 | ends the running turn early, after its current step |
@@ -305,7 +367,7 @@ The composer stays open while the agent works. `acp::run` keeps one turn at a ti
 So a message sent mid-turn takes one of two paths:
 
 - **Steered** into the running turn when the agent supports it:
-  - Claude Code and Codex advertise `initialize` `_meta.steering.supported` and take `_session/steering` (`{sessionId, prompt}`). Patchbay sends `_meta.steering.idleBehavior: "promptRequired"`, so Claude hands back a message that arrives just after its turn ended. Patchbay then sends it as a new turn. Codex ignores this field. In that window it starts a turn of its own, and no `session/prompt` reports when that turn ends.
+  - Claude Code and Codex advertise `initialize` `_meta.steering.supported` and take `_session/steering` (`{sessionId, prompt}`). Patchbay sends `_meta.steering.idleBehavior: "promptRequired"`, so Claude and Codex (codex-acp 2.12.1, read from its code) hand back a message that arrives just after the turn ended. Patchbay then sends it as a new turn. codex-acp 2.2.2 ignored this field: in that window it started a turn of its own, and no `session/prompt` reported when that turn ended.
   - Grok Build takes `x.ai/interject` (`{sessionId, text, content}`) and merges the message at its next safe point. Grok doesn't advertise this, so it is `Extensions.interject`. Its interject carries only text and images, so a message with files or @-mentions waits for the next turn instead.
   - Patchbay checks steering support only from what the agent advertises, never from whether a call returns. Antigravity answers any `_` method with `null`.
 - **Queued** otherwise, or when a steer fails. Patchbay sends queued messages one at a time when the running turn ends normally. A stop, or a turn that ends in an error, drops the queue. The window that sent the dropped messages gets their text back in its composer. For peer agent messages on a non-steering recipient, the messaging MCP also offers `list_queued_agent_messages` / `accept_queued_agent_message` so the busy agent can pull one into the current turn as a tool result (see "Messaging between Code sessions" above).
@@ -317,7 +379,7 @@ Every prompt carries a `promptId`, which the UI generates and the backend fills 
 
 `unqueued` removes messages from the queue: the user clicked ✕ (`code_unqueue`), or the turn was stopped or failed (`restore: true`). The store keys all of this by prompt id, so the sending window, other windows and a catch-up replay all agree. ✕ on a message still waiting under its bubble retracts it the same way: `code_unqueue` takes a steered message out of the running turn as well, the store drops the pending bubble for it, and the agent's late answer to the steer is dropped instead of queued — the steer itself has already gone to the agent. A `userPrompt` without a `promptId` comes from an older host and keeps the old origin check.
 
-**Force send** cancels the running turn instead of waiting for it: `code_prompt` with `force: true` (Ctrl+Enter mid-turn, or Ctrl+Shift+Enter when Ctrl+Enter is the send key; with Enter to send, Ctrl+Enter sends when idle and Shift+Enter is the only newline key), or `code_send_now` for a queued message ("Send now" on its chip) or a steered one the agent may not have read yet ("Send now" under its bubble). The agent thread puts the message at the front of the queue (a `queued` event for a new one), answers any open permission request as cancelled, and sends `session/cancel`. When that `session/prompt` returns, the front of the queue goes out even though the turn was cancelled; the rest of the queue follows as usual. A forced message is never steered. If the cancelled turn hasn't ended after 30 seconds, a notice says so; the message still goes when it does, and Stop drops it. The cancelled turn's output stays in the transcript. Stop after a force drops the queue as usual. The UI offers it only on hosts that report `extensions.forceSend`. **Steered messages** show as pending (`pending` on the user entry, "Waiting for the agent's next step") until a tool call after them has finished and the agent speaks or starts another tool, or the turn ends. ACP reports no read receipt, so this is a guess from the transcript. The agent thread keeps the messages steered into the running turn; `code_send_now` on one moves it to the front of the queue (a `queued` event), ignores the agent's late reply to the steer and cancels the turn. If the agent had already read the steer, it may act on the message twice. `code_send_now` answers what it did, so "Send now" never does nothing: a message no longer waiting, or one already in the running turn of a host that steers instead of cancelling, comes back as an error the UI shows as a toast. Test: `send_now_takes_a_steered_message_out_of_the_turn`. Exception: Claude Code and Patchbay's agent (host-only `Extensions.force_steers`, plus `background_tools` for Patchbay's agent). A steer moves a running foreground shell command to the background, as the Claude Code CLI does, where `session/cancel` kills it, so a forced send and "Send now" steer the message in and cancel nothing. Patchbay's agent first gets `patchbay/background_tools` (see harness.md). Stop still cancels. The cost: a forced send during a model reply, or a tool other than Bash, waits for it to end.
+**Force send** cancels the running turn instead of waiting for it: `code_prompt` with `force: true` (Ctrl+Enter mid-turn, or Ctrl+Shift+Enter when Ctrl+Enter is the send key; with Enter to send, Ctrl+Enter sends when idle and Shift+Enter is the only newline key), or `code_send_now` for a queued message ("Send now" on its chip) or a steered one the agent may not have read yet ("Send now" under its bubble). The agent thread puts the message at the front of the queue (a `queued` event for a new one), answers any open permission request as cancelled, and sends `session/cancel`. When that `session/prompt` returns, the front of the queue goes out even though the turn was cancelled; the rest of the queue follows as usual. A forced message is never steered. If the cancelled turn hasn't ended after 30 seconds, a notice says so; the message still goes when it does, and Stop drops it. The cancelled turn's output stays in the transcript. Stop after a force drops the queue as usual. The UI offers it only on hosts that report `extensions.forceSend`. **Steered messages** show as pending (`pending` on the user entry, "Waiting for the agent's next step") until a tool call after them has finished and the agent speaks or starts another tool, or the turn ends. ACP reports no read receipt, so this is a guess from the transcript. The agent thread keeps the messages steered into the running turn; `code_send_now` on one moves it to the front of the queue (a `queued` event), ignores the agent's late reply to the steer and cancels the turn. If the agent had already read the steer, it may act on the message twice. `code_send_now` answers what it did, so "Send now" never does nothing: a message no longer waiting, or one already in the running turn of a host that steers instead of cancelling, comes back as an error the UI shows as a toast. Test: `send_now_takes_a_steered_message_out_of_the_turn`. Exception: Claude Code and Patchbay's agent (host-only `Extensions.force_steers`, plus `background_tools` for Patchbay's agent). `session/cancel` kills a running foreground shell command, so a forced send and "Send now" steer the message in and cancel nothing. Patchbay's agent first gets `patchbay/background_tools`, which moves the command to the background (see harness.md). Claude's adapter did that on any steer up to 0.93; since then (checked in 0.119.2) a steer waits for the next tool boundary, so for Claude Code a forced send does no more than a plain one. Stop still cancels. The cost: a forced send during a model reply, or a tool other than Bash (for Claude Code, any tool), waits for it to end.
 
 Tests: `steering_joins_the_running_turn`, `a_refused_steer_waits_for_the_next_turn`, `prompts_mid_turn_wait_without_steering`, `stopping_hands_back_the_queue`, `grok_interjects_text_and_queues_files`, `force_send_cancels_the_turn_instead_of_steering` and `send_now_jumps_the_queue` drive the fake agent in `acp.rs`. `fakeBackend.ts` steers for Grok, Claude Code and Codex, and queues for the other agents.
 
@@ -341,6 +403,7 @@ Observed quirks:
 Probed from Patchbay's own launch path (`cargo test --lib agents_live -- --ignored`) with codex-acp 2.2.2 and the Antigravity ACP server 1.4.1. The machine had no sign-in for either, so the runs used placeholder API keys under a throwaway `HOME`. Start, model list, model switch, restart and model restore pass for both. No prompt has gone end to end yet.
 
 - **Codex** (`@agentclientprotocol/codex-acp`, the adapter the ACP registry lists; it bundles the Codex binary). It reports both legacy `modes` and config options: `mode`, `model`, `reasoning_effort`, `collaboration_mode` (Default / Plan) and `fast-mode`. Its modes are approval and sandbox presets. Patchbay starts it in `read-only` (`INITIAL_AGENT_MODE`, then `set_mode`) and hides `workspace-write`, `agent` ("Auto review", the adapter's default) and `agent-full-access`. `read-only` asks before every edit and network use, but its sandbox runs shell commands without asking; that is listed as a gap. The adapter reads an API key from the environment only when told to sign in with one, so Patchbay sets `DEFAULT_AUTH_REQUEST={"methodId":"api-key"}` when `OPENAI_API_KEY` or `CODEX_API_KEY` is set. `session/load` of a session that never got a prompt fails, and Patchbay falls back to a new session.
+- **Codex adapter 2.12.1 (2026-12-24).** The pin moved from 2.2.2 because that release can only install Codex 0.160.x, and Codex's model catalog asks for 0.166.0 or newer for `gpt-6.2-sol`; an older Codex gets a 400 `model_not_found` on a ChatGPT login. 2.12.1 installs Codex 0.172.x. Checked by reading both packages, not yet with a real login: the four modes keep their approval, sandbox and network settings; a mode change still applies from the next turn; the sign-in methods and the error data of a usage limit are the same (the reset time is only in the text). New in 2.12.1: the user's Codex permission profiles appear as `permission-profile:<id>` modes, which Patchbay hides, refuses and switches back like the presets; and `request_user_input_async` questions arrive as forms. Such a form can outlive its turn, and an answer given after the turn ended starts a turn no `session/prompt` reports, so Patchbay declines the form, which starts no turn, and shows the question as a notice to answer with a normal message. A `codex-acp` on PATH, or one set in Settings, is used instead of the pin; Patchbay logs a warning when the version differs.
 - **Antigravity** (Google's `agy_acp_server`, a ~930 MB Python archive plus `localharness_external`, from `dl.google.com/agy-extensions/…` as listed in the ACP registry). Not on npm, so there is no npx fallback; the user unpacks it and sets the path in Settings, or puts it on PATH. It reports `model`, `mode` and `thought_level` config options plus legacy fields. Patchbay selects `default` and hides `auto_edit` and `yolo`. `session/load` works even for an empty session. It refuses `session/new` until `auth.type` is set in `$GEMINI_HOME/antigravity-acp/settings.json` or a client calls `authenticate`. It keeps a per-workspace trust list (`trusted_workspaces.json`); how an untrusted workspace prompts over ACP is unverified. Plan / quota windows are not known to arrive over ACP; see **Antigravity plan usage** above.
 - `.codex/` and `.gemini/` joined the protected paths in `permissions.rs`.
 

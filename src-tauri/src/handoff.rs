@@ -225,7 +225,7 @@ pub fn package(
 }
 
 /// [`package`] with an explicit bundle limit; tests lower it (a real multi-GB fixture is the
-/// thing this exists to avoid).
+/// thing this exists to avoid). A package that fails leaves nothing in the outbox.
 fn package_with_max(
     data_dir: &Path,
     agent_home: &Path,
@@ -235,11 +235,32 @@ fn package_with_max(
     max_bundle: u64,
 ) -> Result<(PathBuf, Meta)> {
     let dir = outbox(data_dir).join(format!("{kind}-{}-{}", s.id, crate::db::new_id()));
-    std::fs::create_dir_all(&dir)?;
+    let built = std::fs::create_dir_all(&dir)
+        .map_err(Into::into)
+        .and_then(|()| fill_package(&dir, data_dir, agent_home, s, kind, have, max_bundle));
+    match built {
+        Ok(meta) => Ok((dir, meta)),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            Err(e)
+        }
+    }
+}
+
+/// Write the package's files into `dir`. [`package_with_max`] removes `dir` when this fails.
+fn fill_package(
+    dir: &Path,
+    data_dir: &Path,
+    agent_home: &Path,
+    s: &CodeSession,
+    kind: &str,
+    have: &[String],
+    max_bundle: u64,
+) -> Result<Meta> {
     let cwd = Path::new(&s.cwd);
     let mut files = Vec::new();
     let reference = format!("refs/patchbay/{kind}/{}", s.id);
-    let git_meta = match snapshot(cwd, &reference, &dir)? {
+    let git_meta = match snapshot(cwd, &reference, dir)? {
         Some((top, mut g)) => {
             let mut args: Vec<String> = vec!["bundle".into(), "create".into(), dir.join("workspace.bundle").to_string_lossy().into_owned(), reference.clone()];
             let mut known = Vec::new();
@@ -256,7 +277,6 @@ fn package_with_max(
                 let shipped = shipped_objects(&top, &g.commit, &known)?;
                 if let Some(reason) = oversize_reason(&shipped, max_bundle) {
                     tracing::warn!(session = %s.id, "{reason}");
-                    let _ = std::fs::remove_dir_all(&dir);
                     bail!("{reason}");
                 }
                 args.extend(known.iter().map(|h| format!("^{h}")));
@@ -273,6 +293,9 @@ fn package_with_max(
     if git_meta.is_none() {
         if !cwd.is_dir() {
             bail!("{} doesn't exist on this computer", s.cwd);
+        }
+        if holds_own_data(data_dir, cwd)? {
+            bail!("This folder contains Patchbay's own data, so it can't be copied to another computer.");
         }
         let size = dir_size(cwd)?;
         if size > MAX_TARBALL {
@@ -291,7 +314,7 @@ fn package_with_max(
     // homes and get the hand-off note instead.
     if matches!(s.agent.as_str(), "patchbay" | "grok")
         && let Some(sid) = &s.acp_session_id
-        && let Some(bytes) = agent_state::export(agent_home, &s.agent, &s.cwd, sid)?
+        && let Some(bytes) = agent_state::export(data_dir, agent_home, &s.agent, &s.cwd, sid)?
     {
         std::fs::write(dir.join("agent.tar"), bytes)?;
         agent = true;
@@ -309,7 +332,18 @@ fn package_with_max(
         created_at: crate::db::now_ms(),
     };
     std::fs::write(dir.join("meta.json"), serde_json::to_vec_pretty(&meta)?)?;
-    Ok((dir, meta))
+    Ok(meta)
+}
+
+/// Whether copying `cwd` would read Patchbay's own data: the data folder is `cwd` or inside it, or a file in
+/// `cwd` is a live database under another name. Code in the app process must not open these files; see
+/// `LiveDatabases`.
+fn holds_own_data(data_dir: &Path, cwd: &Path) -> Result<bool> {
+    if data_dir.canonicalize()?.starts_with(cwd.canonicalize()?) {
+        return Ok(true);
+    }
+    let live = patchbay_agent::LiveDatabases::new(data_dir);
+    Ok(walk(cwd)?.iter().any(|e| live.holds(&e.path())))
 }
 
 fn dir_size(p: &Path) -> Result<u64> {
@@ -636,6 +670,75 @@ mod tests {
         // Changes arrive uncommitted and unstaged.
         assert_eq!(git(&dst, &["diff", "--cached", "--name-only"]).unwrap(), "");
         assert!(git(&dst, &["status", "--porcelain"]).unwrap().contains("M a.txt"));
+    }
+
+    /// A plain folder that is, holds or links to Patchbay's data is not copied, and nothing is left to send. One
+    /// with an ordinary link is.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_with_patchbays_own_data_is_not_copied() {
+        let base = crate::test_support::TestDir::new("pb", "handoff-own-data");
+        let (outer, src) = (base.join("outer"), base.join("src"));
+        let data = outer.join("nested/data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(data.join("patchbay.sqlite"), "").unwrap();
+        std::fs::write(base.join("ordinary.txt"), "hello").unwrap();
+        std::os::unix::fs::symlink(&outer, base.join("outer-link")).unwrap();
+        let refused = |cwd: &Path, what: &str| {
+            let err = package(&data, &data, &session(cwd), "handoff", &[]).map(|_| ()).expect_err(what).to_string();
+            assert_eq!(err, "This folder contains Patchbay's own data, so it can't be copied to another computer.", "{what}");
+            assert_eq!(std::fs::read_dir(outbox(&data)).unwrap().count(), 0, "{what}: something was left to send");
+        };
+        // Asked directly, not through `package`: if this check broke, the archive would be written into the
+        // folder it copies and grow until the disk is full. No database there, so the folder alone decides.
+        std::fs::rename(data.join("patchbay.sqlite"), base.join("aside")).unwrap();
+        for cwd in [&outer, &data, &base.join("outer-link")] {
+            assert!(holds_own_data(&data, cwd).unwrap(), "{}", cwd.display());
+        }
+        std::fs::rename(base.join("aside"), data.join("patchbay.sqlite")).unwrap();
+        let at = src.join("sub/notes.txt");
+        std::fs::hard_link(data.join("patchbay.sqlite"), &at).unwrap();
+        refused(&src, "a hard link");
+        std::fs::remove_file(&at).unwrap();
+        std::os::unix::fs::symlink(data.join("patchbay.sqlite"), &at).unwrap();
+        refused(&src, "a soft link");
+        std::fs::remove_file(&at).unwrap();
+
+        std::fs::hard_link(base.join("ordinary.txt"), &at).unwrap();
+        std::os::unix::fs::symlink(base.join("ordinary.txt"), src.join("soft.txt")).unwrap();
+        let (dir, meta) = package(&data, &data, &session(&src), "handoff", &[]).unwrap();
+        assert!(meta.tarball);
+        let dst = base.join("dst");
+        apply_tarball(&dir.join("workspace.tar"), &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join("sub/notes.txt")).unwrap(), "hello");
+        assert!(dst.join("soft.txt").is_symlink());
+    }
+
+    /// Whichever step fails, early or late, the outbox is empty afterwards.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_package_leaves_nothing_in_the_outbox() {
+        let base = crate::test_support::TestDir::new("pb", "handoff-failed");
+        // The copied folder is beside the data folder, never around it.
+        let (src, data, home) = (base.join("src"), base.join("data"), base.join("home"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(src.join("a.txt"), "hello").unwrap();
+        std::fs::write(data.join("patchbay.sqlite"), "").unwrap();
+        let fails = |s: &CodeSession, why: &str| {
+            let err = package(&data, &home, s, "handoff", &[]).map(|_| ()).expect_err(why).to_string();
+            assert!(err.contains(why), "{err}");
+            assert_eq!(std::fs::read_dir(outbox(&data)).unwrap().count(), 0, "{why}: something was left to send");
+        };
+        fails(&session(&base.join("missing")), "doesn't exist on this computer");
+
+        // Fails after the folder was archived.
+        let sessions = patchbay_agent::sessions_dir(&home);
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::hard_link(data.join("patchbay.sqlite"), sessions.join("s1.jsonl")).unwrap();
+        let s = CodeSession { agent: "patchbay".into(), acp_session_id: Some("s1".into()), ..session(&src) };
+        fails(&s, "This session's files contain Patchbay's own data");
     }
 
     #[test]

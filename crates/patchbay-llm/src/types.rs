@@ -544,10 +544,18 @@ pub struct Hints {
     /// Preserved thinking is signed against the prefix it was made under, and system, tools or an
     /// earlier message has changed since: ask again once with the bad blocks dropped.
     pub prefix_mismatch: bool,
+    /// A 429 that names a used-up quota or spend limit: it needs payment or credit, like a 402.
+    pub billing: bool,
+    /// When the limit clears (epoch seconds), from a time the response stated in a header or field and
+    /// counted from its arrival. Read it through [`Error::resets_at`].
+    pub resets_at: Option<u64>,
 }
 
 /// The `code` an error carries once its HTTP status and text say the prompt did not fit.
 pub const CONTEXT_OVERFLOW_CODE: &str = "context_length_exceeded";
+
+/// The error kind of a limit that clears by itself.
+const RATE_LIMIT: &str = "rate_limit";
 
 const GROK_HINT: &str = " (the plan's usage is used up, or this account has no Grok subscription)";
 
@@ -565,6 +573,9 @@ pub(crate) fn hints(status: Option<u16>, raw: &str) -> Hints {
             && ["required", "missing", "provide"].iter().any(|w| lower.contains(w)),
         adaptive_refused: crate::wire::anthropic::refuses_adaptive(raw),
         prefix_mismatch: status == Some(400) && lower.contains("bound to a different conversation"),
+        // Never read from the text: see `Error::from_answer` and `Client::attempt`.
+        billing: false,
+        resets_at: None,
     }
 }
 
@@ -593,6 +604,34 @@ fn says_overflow(status: u16, raw: &str) -> bool {
 }
 
 impl Error {
+    fn http_diagnosis(&self) -> Option<(&'static str, &'static str)> {
+        Some(match self.status? {
+            401 => ("auth", "The provider refused the key or sign-in. Check your key or sign-in."),
+            402 => ("billing", "The provider needs payment or credit."),
+            429 if self.hints.billing => ("billing", "The provider needs payment or credit."),
+            403 => ("forbidden", "The provider does not allow this request for this account or model."),
+            404 | 410 => ("model_unavailable", "The model or endpoint is unavailable. Pick another model or check the address."),
+            429 => (RATE_LIMIT, "The provider is limiting requests."),
+            500..=599 => ("overloaded", "The provider had a problem. Try again later."),
+            _ => return None,
+        })
+    }
+
+    /// Patchbay's error kind for this HTTP status (and, for a 429, the limit it named), or for the
+    /// plan limit a stream reported by its code.
+    pub fn error_kind(&self) -> Option<&'static str> {
+        match self.http_diagnosis() {
+            Some((kind, _)) => Some(kind),
+            None => self.code.as_deref().filter(|c| errbody::is_plan_limit(c)).map(|_| RATE_LIMIT),
+        }
+    }
+
+    /// When a rate or usage limit clears (epoch seconds), if the response said so. `None` for every
+    /// other kind of error, whatever its response stated.
+    pub fn resets_at(&self) -> Option<u64> {
+        self.hints.resets_at.filter(|_| self.error_kind() == Some(RATE_LIMIT))
+    }
+
     pub fn new(message: impl Into<String>) -> Self {
         Error { message: message.into(), status: None, code: None, retryable: false, cancelled: false, retry_after: None, hints: Hints::default() }
     }
@@ -630,12 +669,25 @@ impl Error {
 
     /// [`Error::from_response`] with the debug flag given (it is read once per process, so tests pass it).
     pub fn from_response_with(status: u16, server_code: Option<&str>, raw: &str, body: &str, debug: bool) -> Self {
+        Self::from_answer(status, server_code, raw, body, false, debug)
+    }
+
+    /// [`Error::from_response_with`] for a caller that has the whole response: `resets` is whether it
+    /// (headers included) states a usable time at which the limit clears.
+    pub(crate) fn from_answer(status: u16, server_code: Option<&str>, raw: &str, body: &str, resets: bool, debug: bool) -> Self {
         let mut e = Error::http(status, raw);
         // llama.cpp names the overflow in the error's `type`, not its message or code.
         if e.code.is_none() && status == 400 && body.contains("exceed_context_size_error") {
             e.code = Some(CONTEXT_OVERFLOW_CODE.to_owned());
         }
         e.hints = hints(Some(status), raw);
+        // A spent quota or spend limit does not clear in a retry's wait, so a 429 that names one is final.
+        if let Some(limit) = (status == 429).then(|| errbody::spent_limit(body)).flatten() {
+            e.retryable = false;
+            // An OpenCode limit that says when it resets needs waiting, not payment. No other recovery
+            // applies: each of them asks again.
+            e.hints = Hints { billing: limit == errbody::SpentLimit::Billing || !resets, ..Hints::default() };
+        }
         // Overflow read from the provider's words (it named no code) is still said, in our own words.
         let overflow = if e.is_context_overflow() { " (the prompt did not fit the model's context window)" } else { "" };
         e.message = if e.hints.prefix_mismatch {
@@ -644,7 +696,15 @@ impl Error {
             format!("error response{}{overflow}{}", errbody::detail_with(body, debug), grok_hint(status, raw))
         };
         if e.code.is_none() {
-            e.code = server_code.and_then(errbody::known_code);
+            e.code = match server_code {
+                Some(c) => errbody::known_code(c),
+                None => serde_json::from_str(body).ok().and_then(|v| errbody::type_code(&v)),
+            };
+        }
+        // What the code means says more than the status does.
+        let sentence = e.code.as_deref().and_then(errbody::sentence).or(e.http_diagnosis().map(|(_, s)| s));
+        if let Some(sentence) = sentence {
+            e.message = format!("{sentence} {}", e.message);
         }
         e
     }
@@ -667,6 +727,33 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_status_gives_safe_sentence_and_kind() {
+        let _flag = errbody::testing::debug_flag(false);
+        let raw = "sk-test-ECHOED-KEY";
+        let body = r#"{"error":{"message":"sk-test-ECHOED-KEY","code":"model_not_found","type":"sk-test-ECHOED-KEY"}}"#;
+        for (status, kind, sentence, retryable) in [
+            (401, Some("auth"), "The provider refused the key or sign-in. Check your key or sign-in.", false),
+            (402, Some("billing"), "The provider needs payment or credit.", false),
+            (403, Some("forbidden"), "The provider does not allow this request for this account or model.", false),
+            (404, Some("model_unavailable"), "The model or endpoint is unavailable. Pick another model or check the address.", false),
+            (410, Some("model_unavailable"), "The model or endpoint is unavailable. Pick another model or check the address.", false),
+            (418, None, "", false),
+            (429, Some("rate_limit"), "The provider is limiting requests.", true),
+            (500, Some("overloaded"), "The provider had a problem. Try again later.", true),
+            (529, Some("overloaded"), "The provider had a problem. Try again later.", true),
+            (599, Some("overloaded"), "The provider had a problem. Try again later.", true),
+        ] {
+            let e = Error::from_response(status, Some("model_not_found"), raw, body);
+            assert_eq!(e.error_kind(), kind, "HTTP {status}");
+            let prefix = if sentence.is_empty() { String::new() } else { format!("{sentence} ") };
+            assert_eq!(e.to_string(), format!("{prefix}error response (code model_not_found) (HTTP {status})"));
+            assert_eq!(e.retryable, retryable, "HTTP {status}");
+        }
+        let unknown = Error::from_response(418, Some(raw), raw, raw);
+        assert_eq!(unknown.to_string(), "error response (error body not shown; PATCHBAY_DEBUG_ERROR_BODIES=1 shows it) (HTTP 418)");
+    }
 
     #[test]
     fn snapshot_ids_are_not_routing_but_other_models_are() {
@@ -749,6 +836,67 @@ mod tests {
         // Only the debug flag brings the body back.
         let d = Error::from_response_with(401, None, "ECHOED", r#"{"error":{"message":"ECHOED"}}"#, true);
         assert!(d.message.contains("ECHOED"), "{}", d.message);
+    }
+
+    /// These names leave the status-based retry rules in place, except for OpenCode credit errors on 429.
+    #[test]
+    fn a_listed_code_or_type_decides_no_retry() {
+        let _flag = errbody::testing::debug_flag(false);
+        let names = [
+            "inference_failed", "conflict_error", "misalignment_policy_violation", "service_unavailable_error", "server_is_overloaded",
+            "previous_response_not_found", "overloaded_error", "request_too_large", "MissingSessionID", "CreditsError",
+        ];
+        for status in [400, 401, 402, 403, 404, 408, 409, 410, 413, 422, 425, 429, 500, 502, 503, 504, 529] {
+            let plain = Error::from_response(status, None, "x", r#"{"error":{"message":"x"}}"#);
+            assert_eq!(plain.retryable, matches!(status, 408 | 409 | 425 | 429) || status >= 500, "HTTP {status}");
+            for name in names {
+                for field in ["code", "type"] {
+                    let body = format!(r#"{{"error":{{"message":"x","{field}":"{name}"}}}}"#);
+                    let e = Error::from_response(status, (field == "code").then_some(name), "x", &body);
+                    let acts = |e: &Error| (e.retryable, e.error_kind(), e.hints, e.is_context_overflow());
+                    let expected = if (status, field, name) == (429, "type", "CreditsError") {
+                        (false, Some("billing"), Hints { billing: true, ..Hints::default() }, false)
+                    } else {
+                        acts(&plain)
+                    };
+                    assert_eq!(acts(&e), expected, "HTTP {status} {field} {name}");
+                    // The one code that is acted on, and only from the code field, as before.
+                    let too_large = status == 413 || (field == "code" && name == "request_too_large");
+                    assert_eq!(e.is_request_too_large(), too_large, "HTTP {status} {field} {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_documented_code_or_type_says_what_it_means() {
+        let _flag = errbody::testing::debug_flag(false);
+        for (status, code, body, text, kept) in [
+            (409, None, r#"{"type":"error","error":{"type":"conflict_error","message":"ECHOED"}}"#,
+             "The request conflicts with the current state of a resource. error response (type conflict_error) (HTTP 409)", Some("conflict_error")),
+            (403, Some("misalignment_policy_violation"), r#"{"error":{"type":"invalid_request_error","code":"misalignment_policy_violation","message":"ECHOED"}}"#,
+             "The provider's safety monitoring blocked this request. error response (code misalignment_policy_violation, type invalid_request_error) (HTTP 403)",
+             Some("misalignment_policy_violation")),
+            (503, Some("server_is_overloaded"), r#"{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"ECHOED"}}"#,
+             "The model is temporarily overloaded. Try again later. error response (code server_is_overloaded, type service_unavailable_error) (HTTP 503)",
+             Some("server_is_overloaded")),
+            (400, None, r#"{"type":"error","error":{"type":"MissingSessionID","message":"ECHOED"}}"#,
+             "The provider needs a session id with the request. error response (type MissingSessionID) (HTTP 400)", Some("MissingSessionID")),
+            // Not a refused key, whatever the status says.
+            (401, None, r#"{"type":"error","error":{"type":"CreditsError","message":"ECHOED"}}"#,
+             "The provider needs payment or credit. error response (type CreditsError) (HTTP 401)", Some("CreditsError")),
+            // No documented meaning: the code shows and the status alone speaks.
+            (400, Some("inference_failed"), r#"{"error":{"code":"inference_failed","message":"ECHOED"}}"#,
+             "error response (code inference_failed) (HTTP 400)", Some("inference_failed")),
+            (410, Some("inference_failed"), r#"{"error":{"code":"inference_failed","message":"ECHOED"}}"#,
+             "The model or endpoint is unavailable. Pick another model or check the address. error response (code inference_failed) (HTTP 410)", Some("inference_failed")),
+            // An unlisted code hides itself and its place is not taken by the type.
+            (409, Some("ECHOED"), r#"{"error":{"type":"conflict_error","code":"ECHOED"}}"#, "error response (type conflict_error) (HTTP 409)", None),
+        ] {
+            let e = Error::from_response(status, code, "ECHOED", body);
+            assert_eq!((e.to_string().as_str(), e.code.as_deref()), (text, kept), "{body}");
+            assert!(!format!("{e:?}").contains("ECHOED"), "{e:?}");
+        }
     }
 
     #[test]

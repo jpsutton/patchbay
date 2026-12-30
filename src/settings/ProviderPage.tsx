@@ -6,10 +6,11 @@ import {
   type ChatGptStatus,
   type DiscoveredModel,
   type Provider,
+  type ProviderExtraNames,
   type ProviderKind,
   type ProviderSignIn,
 } from "../lib/ipc";
-import { canSaveExtras, extraEntries, type ExtraRow, type ExtrasLoad } from "../lib/providerExtras";
+import { canSaveExtras, extraEntries, extrasDirty, type ExtraRow, type ExtrasLoad } from "../lib/providerExtras";
 import { openExternal } from "../lib/external";
 import { useStore } from "../lib/store";
 import { TerminalPane } from "../terminal/TerminalPane";
@@ -76,8 +77,23 @@ export function Field({
   );
 }
 
+/** Tell the page whether an editor has unsaved edits, and that it has none once the editor goes away. */
+function useReportDirty(dirty: boolean, onDirty?: (dirty: boolean) => void) {
+  useEffect(() => {
+    onDirty?.(dirty);
+    return () => onDirty?.(false);
+  }, [dirty, onDirty]);
+}
+
+type Leave = (go: () => void) => Promise<void>;
+
 /** Sign-in, status, sign-out and the plan's scope for a ChatGPT subscription provider. */
-function ChatGptLoginSection({ provider, onSaved }: { provider: Provider | null; onSaved: (p: Provider) => void }) {
+function ChatGptLoginSection({ provider, onSaved, leave, setFormBusy }: {
+  provider: Provider | null;
+  onSaved: (p: Provider) => Promise<void>;
+  leave: Leave;
+  setFormBusy: (busy: boolean) => void;
+}) {
   const [status, setStatus] = useState<ChatGptStatus | null>(null);
   const [waiting, setWaiting] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -128,10 +144,13 @@ function ChatGptLoginSection({ provider, onSaved }: { provider: Provider | null;
     }
   };
   const otherAccount = async () => {
+    setFormBusy(true);
     try {
-      onSaved(await api.chatgptUseOtherAccount(provider.id));
+      await onSaved(await api.chatgptUseOtherAccount(provider.id));
     } catch (e) {
       setNote(errorText(e));
+    } finally {
+      setFormBusy(false);
     }
   };
   const button = "rounded-md border border-border px-3 py-1.5 text-xs hover:border-accent disabled:opacity-50";
@@ -156,7 +175,7 @@ function ChatGptLoginSection({ provider, onSaved }: { provider: Provider | null;
         <button className={button} onClick={signOut}>
           Sign out
         </button>
-        <button className={button} onClick={otherAccount}>
+        <button className={button} onClick={() => leave(otherAccount)}>
           Use a different ChatGPT account
         </button>
         <button className={button} onClick={() => openExternal(CHATGPT_USAGE_URL)}>
@@ -168,7 +187,18 @@ function ChatGptLoginSection({ provider, onSaved }: { provider: Provider | null;
   );
 }
 
-function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSaved: (p: Provider) => void }) {
+function ProviderEditor({
+  provider,
+  onSaved,
+  leave,
+  onDirty,
+}: {
+  provider: Provider | null;
+  onSaved: (p: Provider) => Promise<void>;
+  leave: Leave;
+  /** Whether the form differs from what is stored. */
+  onDirty?: (dirty: boolean) => void;
+}) {
   const [name, setName] = useState(provider?.name ?? "");
   const [kind, setKind] = useState<ProviderKind>(provider?.kind ?? "openai_chat");
   const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? "");
@@ -180,6 +210,9 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
   const [anthropicDir, setAnthropicDir] = useState(provider?.anthropicConfigDir ?? "");
   const [anthropicProfile, setAnthropicProfile] = useState(provider?.anthropicProfile ?? "");
   const [busy, setBusy] = useState(false);
+  // The stored provider the form shows (null: a new provider), which is what an edit differs from.
+  const [saved, setSaved] = useState(provider);
+  const [previousProvider, setPreviousProvider] = useState(provider);
   const setToast = useStore((s) => s.setToast);
   const useClaudeLogin = kind === "anthropic" && authMode === "claude_login";
   const useGrokLogin = kind === "openai_responses" && authMode === "grok_login";
@@ -191,21 +224,95 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
   const savedSignIn =
     provider && provider.authMode === authMode && (useClaudeLogin || useAnthropicProfile) ? provider : null;
 
-  useEffect(() => {
-    setName(provider?.name ?? "");
-    setKind(provider?.kind ?? "openai_chat");
-    setBaseUrl(provider?.baseUrl ?? "");
-    setAuthMode(provider?.authMode ?? "api_key");
-    setClaudeDir(provider?.claudeConfigDir ?? "");
-    setGrokHome(provider?.grokHome ?? "");
-    setGeminiHome(provider?.geminiHome ?? "");
-    setAnthropicDir(provider?.anthropicConfigDir ?? "");
-    setAnthropicProfile(provider?.anthropicProfile ?? "");
-    setKey("");
-  }, [provider?.id]);
+  /** Show a stored provider in the form (null: the empty form for a new one). */
+  const fill = (p: Provider | null, keepKey = false) => {
+    setName(p?.name ?? "");
+    setKind(p?.kind ?? "openai_chat");
+    setBaseUrl(p?.baseUrl ?? "");
+    setAuthMode(p?.authMode ?? "api_key");
+    setClaudeDir(p?.claudeConfigDir ?? "");
+    setGrokHome(p?.grokHome ?? "");
+    setGeminiHome(p?.geminiHome ?? "");
+    setAnthropicDir(p?.anthropicConfigDir ?? "");
+    setAnthropicProfile(p?.anthropicProfile ?? "");
+    if (!keepKey) setKey("");
+  };
+
+  /**
+   * The stored provider changed and it is the same one: a field the user has not edited (the form still
+   * shows its old stored value) takes the new stored value, an edited field keeps its edit, and a typed
+   * key stays.
+   */
+  const refill = (was: Provider, now: Provider) => {
+    const take = <T,>(value: T, old: T, stored: T, set: (v: T) => void) => {
+      if (value === old) set(stored);
+    };
+    take(name, was.name, now.name, setName);
+    take(kind, was.kind, now.kind, setKind);
+    take(baseUrl, was.baseUrl, now.baseUrl, setBaseUrl);
+    take(authMode, was.authMode, now.authMode, setAuthMode);
+    take(claudeDir, was.claudeConfigDir ?? "", now.claudeConfigDir ?? "", setClaudeDir);
+    take(grokHome, was.grokHome ?? "", now.grokHome ?? "", setGrokHome);
+    take(geminiHome, was.geminiHome ?? "", now.geminiHome ?? "", setGeminiHome);
+    take(anthropicDir, was.anthropicConfigDir ?? "", now.anthropicConfigDir ?? "", setAnthropicDir);
+    take(anthropicProfile, was.anthropicProfile ?? "", now.anthropicProfile ?? "", setAnthropicProfile);
+  };
+
+  /** A save that worked: the backend trims what it stores, so the form shows that and reads as saved. */
+  const showSaved = (p: Provider, keepKey: boolean) => {
+    fill(p, keepKey);
+    setSaved(p);
+    onSaved(p);
+  };
+
+  // Any field that differs from the stored provider, or a typed key.
+  const dirty =
+    key !== "" ||
+    name !== (saved?.name ?? "") ||
+    kind !== (saved?.kind ?? "openai_chat") ||
+    baseUrl !== (saved?.baseUrl ?? "") ||
+    authMode !== (saved?.authMode ?? "api_key") ||
+    claudeDir !== (saved?.claudeConfigDir ?? "") ||
+    grokHome !== (saved?.grokHome ?? "") ||
+    geminiHome !== (saved?.geminiHome ?? "") ||
+    anthropicDir !== (saved?.anthropicConfigDir ?? "") ||
+    anthropicProfile !== (saved?.anthropicProfile ?? "");
+  // A catalog refresh updates the stored provider the form shows: another provider fills the form, and
+  // the same one keeps its edits.
+  if (provider !== previousProvider) {
+    setPreviousProvider(provider);
+    if (provider && saved && provider.id === saved.id) refill(saved, provider);
+    else fill(provider);
+    setSaved(provider);
+  }
+  useReportDirty(dirty, onDirty);
+
+  const save = async (removeKey = false) => {
+    setBusy(true);
+    try {
+      const p = await api.saveProvider({
+        id: provider?.id,
+        name,
+        kind,
+        baseUrl,
+        authMode: useLogin ? authMode : "api_key",
+        claudeConfigDir: useClaudeLogin ? claudeDir : undefined,
+        grokHome: useGrokLogin ? grokHome : undefined,
+        geminiHome: useAntigravityLogin ? geminiHome : undefined,
+        anthropicConfigDir: useAnthropicProfile ? anthropicDir : undefined,
+        anthropicProfile: useAnthropicProfile ? anthropicProfile : undefined,
+        apiKey: useLogin || removeKey ? "" : key || undefined,
+      });
+      showSaved(p, removeKey);
+    } catch (e) {
+      setToast(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
-    <div className="flex flex-col gap-3">
+    <fieldset disabled={busy} className="flex min-w-0 flex-col gap-3">
       {!provider && (
         <div className="flex flex-wrap gap-2">
           {PRESETS.map((p) => (
@@ -367,7 +474,7 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
           <p className="text-xs text-ok">Signed in via grok on this machine — no API key stored.</p>
         </>
       )}
-      {useChatgptLogin && <ChatGptLoginSection provider={provider} onSaved={onSaved} />}
+      {useChatgptLogin && <ChatGptLoginSection provider={provider} onSaved={onSaved} leave={leave} setFormBusy={setBusy} />}
       {useAntigravityLogin ? (
         <>
           <label className="flex flex-col gap-1 text-xs text-muted">
@@ -453,57 +560,25 @@ function ProviderEditor({ provider, onSaved }: { provider: Provider | null; onSa
           />
         </label>
       )}
-      <div className="flex gap-2">
+      <div className="flex items-center gap-2">
         <button
           className="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-50"
           disabled={busy || !name.trim() || !baseUrl.trim() || (useAnthropicProfile && !anthropicProfile.trim())}
-          onClick={async () => {
-            setBusy(true);
-            try {
-              const p = await api.saveProvider({
-                id: provider?.id,
-                name,
-                kind,
-                baseUrl,
-                authMode: useLogin ? authMode : "api_key",
-                claudeConfigDir: useClaudeLogin ? claudeDir : undefined,
-                grokHome: useGrokLogin ? grokHome : undefined,
-                geminiHome: useAntigravityLogin ? geminiHome : undefined,
-                anthropicConfigDir: useAnthropicProfile ? anthropicDir : undefined,
-                anthropicProfile: useAnthropicProfile ? anthropicProfile : undefined,
-                apiKey: useLogin ? "" : key ? key : undefined,
-              });
-              setKey("");
-              onSaved(p);
-            } catch (e) {
-              setToast(errorText(e));
-            } finally {
-              setBusy(false);
-            }
-          }}
+          onClick={() => save()}
         >
-          {provider ? "Save" : "Add provider"}
+          {provider ? "Save provider" : "Add provider"}
         </button>
         {provider?.hasKey && !useLogin && (
           <button
             className="rounded-md px-3 py-1.5 text-xs text-muted hover:text-danger"
-            onClick={async () => {
-              const p = await api.saveProvider({
-                id: provider.id,
-                name,
-                kind,
-                baseUrl,
-                authMode: "api_key",
-                apiKey: "",
-              });
-              onSaved(p);
-            }}
+            onClick={() => save(true)}
           >
             Remove key
           </button>
         )}
+        {dirty && <span className="text-xs text-muted">Unsaved changes</span>}
       </div>
-    </div>
+    </fieldset>
   );
 }
 
@@ -654,23 +729,26 @@ function ExtraList({
   );
 }
 
-function ProviderExtras({ provider }: { provider: Provider }) {
+function ProviderExtras({ provider, onDirty }: { provider: Provider; onDirty?: (dirty: boolean) => void }) {
   const [headers, setHeaders] = useState<ExtraRow[]>([]);
   const [query, setQuery] = useState<ExtraRow[]>([]);
+  // The stored names as last loaded; the rows are compared with them.
+  const [names, setNames] = useState<ProviderExtraNames>({ headers: [], query: [] });
   const [load, setLoad] = useState<ExtrasLoad>("loading");
   const [busy, setBusy] = useState(false);
   const setToast = useStore((s) => s.setToast);
   // The provider this editor shows now; a save that finishes after a switch must not touch the new one.
-  const current = useRef(provider.id);
-  current.current = provider.id;
-  const show = (n: { headers: string[]; query: string[] }) => {
+  const current = useRef<string | null>(null);
+  const show = (n: ProviderExtraNames) => {
     const row = (name: string): ExtraRow => ({ name, value: "", stored: true });
     setHeaders(n.headers.map(row));
     setQuery(n.query.map(row));
+    setNames(n);
     setLoad("loaded");
   };
   useEffect(() => {
     let live = true;
+    current.current = provider.id;
     setHeaders([]);
     setQuery([]);
     setLoad("loading");
@@ -685,10 +763,13 @@ function ProviderExtras({ provider }: { provider: Provider }) {
     );
     return () => {
       live = false;
+      current.current = null;
     };
   }, [provider.id]);
+  const dirty = extrasDirty(load, names.headers, headers) || extrasDirty(load, names.query, query);
+  useReportDirty(dirty, onDirty);
   return (
-    <div className="flex flex-col gap-3">
+    <fieldset disabled={busy} className="flex min-w-0 flex-col gap-3">
       <div className="text-sm font-medium">Extra headers and query parameters</div>
       {load === "failed" && (
         <p className="text-xs text-danger">
@@ -712,7 +793,7 @@ function ProviderExtras({ provider }: { provider: Provider }) {
       <p className="text-xs text-muted">
         A row with a blank value keeps its stored value. Removing every row and saving clears them all.
       </p>
-      <div>
+      <div className="flex items-center gap-2">
         <button
           className="rounded-md border border-border px-3 py-1.5 text-xs hover:border-accent disabled:opacity-50"
           disabled={!canSaveExtras(load, busy)}
@@ -720,10 +801,10 @@ function ProviderExtras({ provider }: { provider: Provider }) {
             const id = provider.id;
             setBusy(true);
             try {
-              const names = await api.setProviderExtras(id, extraEntries(headers), extraEntries(query));
+              const stored = await api.setProviderExtras(id, extraEntries(headers), extraEntries(query));
               if (current.current !== id) return;
-              show(names);
-              setToast("Extras saved");
+              show(stored);
+              setToast("Headers and parameters saved");
             } catch (e) {
               if (current.current === id) setToast(errorText(e));
             } finally {
@@ -731,14 +812,15 @@ function ProviderExtras({ provider }: { provider: Provider }) {
             }
           }}
         >
-          Save extras
+          Save headers and parameters
         </button>
+        {dirty && <span className="text-xs text-muted">Unsaved changes</span>}
       </div>
       <p className="text-xs text-muted">
         Values are stored in the OS keychain only, never in the database, and are not synced to other devices.
         Without a keychain they cannot be saved.
       </p>
-    </div>
+    </fieldset>
   );
 }
 
@@ -842,16 +924,29 @@ function AddModels({ provider, onAdded }: { provider: Provider; onAdded: (modelR
 export function ProviderPage({
   provider,
   onSaved,
+  leave,
   onOpenModel,
 }: {
   provider: Provider | null;
-  onSaved: (p: Provider) => void;
+  onSaved: (p: Provider) => Promise<void>;
+  leave: Leave;
   onOpenModel: (modelRef: string) => void;
 }) {
+  // Each editor reports its own unsaved edits; either one makes the page dirty for leaving it.
+  const [unsavedDetails, setUnsavedDetails] = useState(false);
+  const [unsavedExtras, setUnsavedExtras] = useState(false);
+  const dirty = unsavedDetails || unsavedExtras;
+  useEffect(() => {
+    useStore.getState().setSettingsDirty(dirty);
+    return () => {
+      useStore.getState().setSettingsDirty(false);
+    };
+  }, [dirty]);
+
   return (
     <div className="flex max-w-xl flex-col gap-6">
-      <ProviderEditor provider={provider} onSaved={onSaved} />
-      {provider && <ProviderExtras provider={provider} />}
+      <ProviderEditor provider={provider} onSaved={onSaved} leave={leave} onDirty={setUnsavedDetails} />
+      {provider && <ProviderExtras provider={provider} onDirty={setUnsavedExtras} />}
       {provider && <AddModels provider={provider} onAdded={onOpenModel} />}
       <p className="text-xs text-muted">
         Keys are stored in the OS keychain when available. Chat and Patchbay's coding agent call the

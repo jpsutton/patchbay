@@ -3,7 +3,7 @@
 //!
 //! Patchbay holds no token at rest and never refreshes or writes ant's credentials: when it needs a bearer it asks
 //! `ant auth print-credentials --profile <p> --access-token`, which renews the token itself. The token goes only to
-//! `https://api.anthropic.com` (checked at every use, see [`check_host`]), as `Authorization: Bearer`.
+//! `https://api.anthropic.com` (checked at every use, see `providers::check_sign_in_host`), as `Authorization: Bearer`.
 //! If ant, Claude Code or another tool renews the same profile at the same moment, one renewal can lose and the
 //! profile then needs `ant auth login` again; Patchbay shows that as [`renew_error`] and never retries in a loop.
 //! A profile of its own (e.g. `defense-patchbay`) avoids it.
@@ -18,6 +18,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 use tokio::io::AsyncReadExt;
 
+use crate::providers::{Auth, check_sign_in_host};
+
 /// An ant token is remembered this long at most, so a sign-out or re-login elsewhere is picked up within a minute.
 const MEMO_TTL: Duration = Duration::from_secs(60);
 /// How long one caller waits for ant before it is told ant is still renewing.
@@ -25,9 +27,6 @@ const ANT_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long ant may run before the task that owns it stops it (see [`fetch`]).
 const ANT_CEILING: Duration = Duration::from_secs(5 * 60);
 const MAX_OUT: u64 = 16 * 1024;
-
-/// The only host that may receive the token.
-const API_HOST: &str = "api.anthropic.com";
 
 /// Variables the `ant` child may see. Everything else (above all `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
 /// `ANTHROPIC_PROFILE` and the federation variables) is dropped, so only the named profile can be used.
@@ -61,7 +60,6 @@ const COMPETING_ENV: &[&str] = &[
 
 const NO_ANT: &str = "Not sent: this provider signs in with the ant CLI, and Patchbay can't find `ant` on this computer. Install it (https://platform.claude.com/docs/en/manage-claude/authentication#sign-in-with-the-cli) and try again.";
 const NO_PROFILE: &str = "Not sent: this provider signs in with the ant CLI, but no ant profile is set for it on this computer. Set one in Settings → Providers.";
-const BAD_HOST: &str = "Not sent: an Anthropic profile sign-in may only be used with https://api.anthropic.com. Set the provider's base URL to it.";
 
 fn renew_error(profile: &str) -> String {
     format!(
@@ -83,20 +81,6 @@ fn stopped_error(profile: &str) -> String {
     format!(
         "Not sent: the ant CLI did not finish renewing the sign-in for profile \"{profile}\" and was stopped after 5 minutes. Run `ant auth status --profile {profile}` in a terminal; if it says you are signed out, run `ant auth login --profile {profile}`."
     )
-}
-
-/// The token may go only to `https://api.anthropic.com`: no other scheme, host, port or credentials in the URL.
-/// Called before the token is fetched and again where it is attached, never trusting what was checked at save
-/// (a provider's base URL also arrives by mesh sync).
-pub fn check_host(base_url: &str) -> Result<()> {
-    let ok = reqwest::Url::parse(base_url.trim()).ok().is_some_and(|u| {
-        u.scheme() == "https"
-            && u.host_str() == Some(API_HOST)
-            && u.port().is_none()
-            && u.username().is_empty()
-            && u.password().is_none()
-    });
-    if ok { Ok(()) } else { bail!(BAD_HOST) }
 }
 
 /// A profile name `ant` accepts, safe as an argument (never starts with `-`) and as a file name.
@@ -235,7 +219,7 @@ pub(crate) fn test_remembered(dir: Option<&str>, profile: &str) -> bool {
 
 /// A bearer for the provider's profile, from `ant`. `base_url` is checked first, before `ant` is started.
 pub async fn access_token(base_url: &str, dir: Option<&str>, profile: Option<&str>) -> Result<String> {
-    check_host(base_url)?;
+    check_sign_in_host(Auth::AnthropicProfile, base_url)?;
     let name = profile_name(profile)?;
     let key = memo_key(dir, &name);
     // Before the memo: during a sign-in the old account's remembered token must not be used either.
@@ -481,7 +465,7 @@ mod tests {
     #[test]
     fn only_https_api_anthropic_com_may_receive_the_token() {
         for ok in ["https://api.anthropic.com", "https://api.anthropic.com/v1", "https://api.anthropic.com:443/v1"] {
-            assert!(check_host(ok).is_ok(), "{ok}");
+            assert!(check_sign_in_host(Auth::AnthropicProfile, ok).is_ok(), "{ok}");
         }
         for bad in [
             "http://api.anthropic.com",
@@ -493,7 +477,7 @@ mod tests {
             "http://127.0.0.1:9",
             "",
         ] {
-            assert!(check_host(bad).is_err(), "{bad}");
+            assert!(check_sign_in_host(Auth::AnthropicProfile, bad).is_err(), "{bad}");
         }
     }
 
@@ -845,7 +829,7 @@ mod tests {
         // The host check comes first: no ant is looked up, so this holds on a machine without one.
         for bad in ["http://api.anthropic.com/v1", "https://proxy.example/v1"] {
             let e = access_token(bad, None, Some("defense")).await.unwrap_err().to_string();
-            assert_eq!(e, BAD_HOST, "{bad}");
+            assert!(e.starts_with("An Anthropic profile sign-in may only be used with https://api.anthropic.com;"), "{bad}: {e}");
         }
         let e = access_token("https://api.anthropic.com/v1", None, None).await.unwrap_err().to_string();
         assert_eq!(e, NO_PROFILE);

@@ -5,6 +5,7 @@ import {
   estimateCost,
   type Model,
   type ModelParams,
+  type ModelSessionUsage,
   type Provider,
   type ProviderKind,
   type ReasoningEffort,
@@ -12,6 +13,7 @@ import {
 } from "../lib/ipc";
 import { RESERVED_BODY_FIELDS } from "../lib/reservedBodyFields";
 import { useStore } from "../lib/store";
+import { DeleteModelDialog } from "./DeleteModelDialog";
 import { Field, input } from "./ProviderPage";
 
 const EFFORTS: ReasoningEffort[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -157,6 +159,7 @@ export function ModelPage({
   onDeleted: () => void;
 }) {
   const refreshCatalog = useStore((s) => s.refreshCatalog);
+  const refreshCodeSessions = useStore((s) => s.refreshCodeSessions);
   const defaultModelRef = useStore((s) => s.defaultModelRef);
   const setDefaultModel = useStore((s) => s.setDefaultModel);
   const askConfirm = useStore((s) => s.askConfirm);
@@ -164,6 +167,8 @@ export function ModelPage({
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [busy, setBusy] = useState(false);
+  /** Set while the delete dialog is open: the sessions that need another model first. */
+  const [usage, setUsage] = useState<ModelSessionUsage | null>(null);
 
   useEffect(() => {
     setDraft(toDraft(model));
@@ -233,6 +238,33 @@ export function ModelPage({
     }
   };
 
+  const deleteModel = async (replacementId?: string) => {
+    await api.deleteModel(model.id, replacementId);
+    // The model is gone: a failed reload must not read as a failed delete.
+    await Promise.allSettled([refreshCatalog(), refreshCodeSessions()]);
+    onDeleted();
+  };
+
+  const askDelete = async () => {
+    setError(null);
+    try {
+      const u = await api.modelSessionUsage(model.id);
+      if (u.total > 0) {
+        setUsage(u);
+        return;
+      }
+      const { ok } = await askConfirm({
+        title: "Delete model?",
+        body: `"${model.displayName}" will be removed from ${provider?.name ?? "this provider"}. Conversations that used it keep their history.`,
+        confirmLabel: "Delete",
+        danger: true,
+      });
+      if (ok) await deleteModel();
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+
   const isResponses = provider?.kind === "openai_responses";
   const isChat = provider?.kind === "openai_chat";
 
@@ -257,22 +289,14 @@ export function ModelPage({
         )}
         <button
           className="rounded-md px-2 py-1 text-xs text-muted hover:text-danger"
-          onClick={async () => {
-            const { ok } = await askConfirm({
-              title: "Delete model?",
-              body: `"${model.displayName}" will be removed from ${provider?.name ?? "this provider"}. Conversations that used it keep their history.`,
-              confirmLabel: "Delete",
-              danger: true,
-            });
-            if (!ok) return;
-            await api.deleteModel(model.id);
-            await refreshCatalog();
-            onDeleted();
-          }}
+          onClick={askDelete}
         >
           Delete
         </button>
       </div>
+      {usage && (
+        <DeleteModelDialog model={model} usage={usage} onDelete={deleteModel} onClose={() => setUsage(null)} />
+      )}
 
       {model.paramsError && (
         <div className="break-words text-sm text-danger" role="alert">

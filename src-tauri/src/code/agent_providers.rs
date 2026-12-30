@@ -73,13 +73,17 @@ fn claude_code(db: &Db, model_ref: &str) -> Result<Setup> {
             "Claude Code can't use an Anthropic profile sign-in provider yet. Pick another model in Settings → Coding agents → Claude Code."
         );
     }
+    // Without a key, Claude Code uses its own sign-in, whatever the base URL.
+    providers::check_sign_in_host(r.auth, &r.provider.base_url)?;
+    let own_sign_in_ok = providers::check_sign_in_host(providers::Auth::ClaudeLogin, &r.provider.base_url).is_ok();
     // Claude Code adds `/v1/messages` itself.
     let base = providers::normalize_base_url(&r.provider.base_url);
     let base = base.strip_suffix("/v1").unwrap_or(&base).to_owned();
     let model = r.model.model_id;
     let mut env = vec![("ANTHROPIC_BASE_URL".to_owned(), base)];
     let env_remove = vec!["ANTHROPIC_AUTH_TOKEN".to_owned()];
-    if let Some(key) = r.key {
+    // A server that needs no key gets a placeholder, so the user's own sign-in is never used for it.
+    if let Some(key) = r.key.or_else(|| (!own_sign_in_ok).then(|| "none".to_owned())) {
         env.push(("ANTHROPIC_API_KEY".to_owned(), key));
     }
     for var in [
@@ -274,6 +278,46 @@ mod tests {
         assert_eq!(env["ANTHROPIC_MODEL"], "claude-sonnet-5-5");
         assert_eq!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "claude-sonnet-5-5");
         assert_eq!(s.env_remove, vec!["ANTHROPIC_AUTH_TOKEN".to_owned()]);
+    }
+
+    /// Claude Code uses its own sign-in when it gets no key, so only Anthropic's own host may go without one.
+    #[test]
+    fn claude_code_uses_its_own_sign_in_only_with_anthropic() {
+        let (db, dir) = db();
+        let put = |auth_mode: crate::db::AuthMode, base_url: &str, key: Option<&str>| {
+            let p = Provider {
+                id: "cl".into(), name: "CL".into(), kind: ProviderKind::Anthropic, base_url: base_url.into(),
+                has_key: key.is_some(), auth_mode, claude_config_dir: None, grok_home: None, gemini_home: None,
+                anthropic_config_dir: None, anthropic_profile: None,
+            };
+            db.upsert_provider(&p, key).unwrap();
+        };
+        put(crate::db::AuthMode::ClaudeLogin, "https://api.anthropic.com/v1", None);
+        db.upsert_model(&Model {
+            params_error: None, id: "cm".into(), provider_id: "cl".into(), model_id: "claude-opus-5-5".into(),
+            display_name: "Opus".into(), vision: false, context_window: None, params: ModelParams::default(),
+        })
+        .unwrap();
+        let env = || {
+            setup(&db, AgentKind::ClaudeCode, "cm").map(|s| s.env.into_iter().collect::<std::collections::HashMap<_, _>>())
+        };
+        let own = env().unwrap();
+        assert_eq!(own["ANTHROPIC_BASE_URL"], "https://api.anthropic.com");
+        assert!(!own.contains_key("ANTHROPIC_API_KEY"), "the sign-in is used");
+
+        put(crate::db::AuthMode::ClaudeLogin, "https://proxy.example/v1", None);
+        let e = env().unwrap_err().to_string();
+        assert!(e.contains("https://api.anthropic.com") && !e.contains("proxy.example"), "{e}");
+
+        put(crate::db::AuthMode::default(), "http://127.0.0.1:9/v1", None);
+        let keyless = env().unwrap();
+        assert_eq!(keyless["ANTHROPIC_BASE_URL"], "http://127.0.0.1:9");
+        assert_eq!(keyless["ANTHROPIC_API_KEY"], "none", "never without a key on another server");
+
+        put(crate::db::AuthMode::default(), "https://proxy.example/v1", Some("key-cl"));
+        assert_eq!(env().unwrap()["ANTHROPIC_API_KEY"], "key-cl");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

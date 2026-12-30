@@ -405,12 +405,10 @@ async fn send(rb: reqwest::RequestBuilder) -> Result<Resp, AuthError> {
     Ok(Resp { status, body })
 }
 
-/// Status and a documented code, never the server's words or body (`Error::from_response`, #622).
+/// Status and a documented code, never the server's words or body (#622), and no advice about models.
 fn protocol(r: &Resp) -> AuthError {
-    let code = serde_json::from_str::<Value>(&r.body).ok().and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned));
     // `false`: never the debug-body opt-in; auth responses stay credential-safe even under it.
-    let e = patchbay_llm::Error::from_response_with(r.status, code.as_deref(), "", &r.body, false);
-    AuthError::Protocol(format!("HTTP {}: {}", r.status, e.message))
+    AuthError::Protocol(format!("HTTP {}: error response{}", r.status, patchbay_llm::errbody::detail_with(&r.body, false)))
 }
 
 // ---- refresh outcome ----------------------------------------------------------------------------------------
@@ -2797,6 +2795,12 @@ mod tests {
         assert_eq!(r, Err(AuthError::AccountMismatch));
         assert!(v.get(&record_account(REG)).is_none());
         assert!(m.bodies("/revoke")[0].contains("token=R1"));
+    }
+
+    #[test]
+    fn a_sign_in_error_gives_no_model_advice() {
+        let e = protocol(&Resp { status: 404, body: r#"{"error":"invalid_grant"}"#.into() });
+        assert_eq!(e, AuthError::Protocol("HTTP 404: error response (code invalid_grant)".into()));
     }
 
     #[tokio::test]

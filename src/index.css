@@ -20,7 +20,7 @@
   --color-accent-ink: #9a5a06;
   --color-danger: #c8402f;
   --color-ok: #1e8a4c;
-  --color-warn: #9a5a06;
+  --color-warn: #925505;
   --color-live: #2f6bd8;
   --color-pr: #c2417a;
   --color-add-bg: #ddf5e5;
@@ -334,4 +334,10 @@ html.rounded-window #root {
   .action-row {
     opacity: 1;
   }
+}
+
+/* A drag that can't be dropped anywhere (lib/paneDrag.ts). `*`, because rows, links and fields set their own cursor. */
+.drag-blocked,
+.drag-blocked * {
+  cursor: not-allowed !important;
 }

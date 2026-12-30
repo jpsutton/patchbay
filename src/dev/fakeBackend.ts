@@ -5,6 +5,7 @@ import { emit } from "@tauri-apps/api/event";
 import type { Channel } from "@tauri-apps/api/core";
 import { emptyParams, usesPatchbayModels } from "../lib/ipc";
 import { isRemoteApp, uuid } from "../lib/platform";
+import type { CodeLive } from "../lib/sessionLive";
 import { applyChange, type SidebarEntry } from "../lib/sidebarLayout";
 import type {
   MeshChatEvent,
@@ -564,6 +565,46 @@ function fakeReadmeReplay(csid: string) {
   say("agent_message_chunk", "Fixed. Upgrades now install into whatever folder you picked the first time.\n\n- **Change:** one `InstallDirRegKey` line in `nulamp.nsi`, reading the key the installer already writes.\n- **Checked:** `makensis` builds the setup with no warnings.\n\nFresh installs still default to `Program Files\\nulamp`.");
 }
 
+/**
+ * `?tools=1`: a seeded session, "Tool run times", with calls that carry `_meta.timing`: a single
+ * one, a parallel group whose times overlap, one that waited for approval, a group with a failed
+ * call, and one still running. Its agent runs already, so opening it (phone too) shows them.
+ */
+const toolsDemo = new URLSearchParams(location.search).has("tools");
+let toolsSessionId: string | null = null;
+
+const toolsBase = Date.now() - 10 * 60_000;
+
+function fakeToolsEvents(): CodeEnvelope["event"][] {
+  const events: CodeEnvelope["event"][] = [];
+  const up = (update: Record<string, unknown>) => events.push({ type: "update", update } as CodeEnvelope["event"]);
+  const say = (sessionUpdate: string, text: string) => up({ sessionUpdate, content: { type: "text", text } });
+  /** A finished call: it started `at` ms into the demo and ran for `run` ms. */
+  const call = (toolCallId: string, title: string, kind: string, at: number, run: number, out: string, more: { wait?: number; failed?: boolean; command?: string } = {}) =>
+    up({
+      sessionUpdate: "tool_call", toolCallId, title, kind, status: more.failed ? "failed" : "completed",
+      rawInput: more.command ? { command: more.command, description: title } : {},
+      content: [{ type: "content", content: { type: "text", text: out } }],
+      _meta: { timing: { start_ms: toolsBase + at, run_ms: run, wait_ms: more.wait ?? 0 } },
+    });
+  say("user_message_chunk", "The export is slow. Find out why and fix it.");
+  call("tt-one", "Run the export benchmark", "execute", 0, 12_400, "export: 11.8 s", { command: "pnpm bench export" });
+  say("agent_message_chunk", "The export takes 11.8 s. I'll look at the three places that could cause it.");
+  call("tt-p1", "Search for `writeRow`", "search", 20_000, 1_800, "src/export.ts:41");
+  call("tt-p2", "Read `src/export.ts`", "read", 20_100, 300, "export function writeRow() {}");
+  call("tt-p3", "Fetch the CSV library's notes", "fetch", 20_200, 2_200, "Use the stream writer for large files.");
+  say("agent_message_chunk", "Each row opens the file again. The stream writer avoids that.");
+  call("tt-ask", "Install the stream writer", "execute", 60_000, 4_700, "added 1 package", { wait: 18_000, command: "pnpm add csv-stream" });
+  say("agent_message_chunk", "Installed. Now the change and the tests.");
+  call("tt-f1", "Edit `src/export.ts`", "edit", 70_000, 40, "Edited.");
+  call("tt-f2", "Run the export tests", "execute", 71_000, 74_000, "1 failed, 41 passed", { failed: true, command: "pnpm test export" });
+  call("tt-f3", "Read `src/export.test.ts`", "read", 146_000, 20, "test('empty export', () => {})");
+  say("agent_message_chunk", "An empty export now writes no header. I fixed that and am running the tests again.");
+  up({ sessionUpdate: "tool_call", toolCallId: "tt-run", title: "Run the export tests again", kind: "execute", status: "pending", rawInput: { command: "pnpm test export", description: "Run the export tests again" } });
+  up({ sessionUpdate: "tool_call_update", toolCallId: "tt-run", status: "in_progress", _meta: { timing: { start_ms: Date.now() } } });
+  return events;
+}
+
 /** A canned Grok Bot turn for the dev backend: no model, no usage, an echo for a reply. */
 async function fakeGbotChat(a: Record<string, unknown>) {
   const convId = a.conversationId as string;
@@ -1101,7 +1142,9 @@ const fakeUsage = { input: 0, cachedRead: 0, cacheWrite: 0, output: 0, reasoning
 // ---- mesh: `?mesh=1` starts as a member of a four-computer mesh; otherwise not in one ----
 
 const ME = "n-laptop";
-const meshDemo = new URLSearchParams(location.search).has("mesh");
+const limitsDemo = new URLSearchParams(location.search).has("limits");
+const meshDemo = limitsDemo || new URLSearchParams(location.search).has("mesh");
+const demoLimits: Record<string, CodeLive> = {};
 const mesh: MeshStatus = {
   nodeId: ME,
   name: "laptop",
@@ -1176,6 +1219,7 @@ async function fakeRemoteStream() {
 
 const PHONE = "n-phone";
 const phoneApp = (window as { __PATCHBAY_REMOTE__?: boolean }).__PATCHBAY_REMOTE__ === true;
+const phoneAccess = new URLSearchParams(location.search).get("access") ?? "full";
 const phone = {
   nodeId: PHONE,
   name: "pixel",
@@ -1184,6 +1228,8 @@ const phone = {
   phase: "online",
   error: null as string | null,
   gateway: "n-studio",
+  // `?access=limited`: a phone whose access is not full. `?access=unknown`: a backend that does not say.
+  fullAccess: ({ limited: false, unknown: undefined } as Record<string, boolean | undefined>)[phoneAccess],
   gatewayName: "studio",
   gatewayUrl: "ws://192.168.1.20:41890",
   rttMs: 12,
@@ -1205,6 +1251,11 @@ function phoneMesh() {
     ...mesh.members.slice(1).map((m) => (m.nodeId === "n-studio" ? { ...m, state: "direct" as const } : m)),
   ];
   phone.members = mesh.members;
+  if (phoneAccess === "full") phone.fullAccess = true;
+  Object.assign(mesh, { gateway: phone.gateway, fullAccess: phone.fullAccess });
+  const role = (name: string, takeover: boolean, agent: AgentId | null): LibraryRole =>
+    ({ id: `role-${name}`, name, prompt: `You are the ${name}.`, takeover, agent, modelRef: null, updatedAt: now() });
+  db.libraryRoles = [role("Reviewer", false, "grok"), role("Release desk that also watches the nightly builds and their logs", true, null)];
 }
 
 const CLAUDE_SESSIONS = [
@@ -1293,6 +1344,31 @@ export function install() {
   seed("/home/demo/Projects/nulamp", "OpenCode refactor", 600, "branch", ME, "opencode");
   seed("/home/demo/Projects/nulamp", "Codex prompt migration", 550, "edit", ME, "codex");
   seed("/home/demo/Projects/nulamp", "Kilo quickfix", 500, "chat", ME, "kilo");
+  if (limitsDemo) {
+    const today = new Date();
+    today.setHours(23, 59, 59, 999);
+    const todayReset = Math.min(now() + 3_600_000, today.getTime());
+    const tomorrow = new Date();
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    tomorrow.setHours(16, 40, 0, 0);
+    const guard = { cause: "plan", percent: 95, setting: 95, window: "weekly" } as const;
+    const provider = { cause: "provider" } as const;
+    const limited = (title: string, until: number | null, limitReason: CodeLive["limitReason"], host = ME, needsYou = false) => {
+      seed("/home/demo/Projects/nulamp", title, 450, null, host, "codex");
+      demoLimits[db.code.at(-1)!.id] = {
+        status: needsYou ? "ready" : "exited", busy: needsYou, permissions: [],
+        questions: needsYou ? ["demo-question"] : [],
+        last: 0, limited: true, limitedUntil: until, limitReason,
+      };
+    };
+    limited("Plan guard resets today", todayReset, guard);
+    limited("Plan guard resets tomorrow", tomorrow.getTime(), guard);
+    limited("Plan guard reset unknown", null, guard);
+    limited("Provider limit resets today", todayReset, provider);
+    limited("Provider reset unknown", null, provider);
+    limited("Remote session at its limit", tomorrow.getTime(), provider, "n-studio");
+    limited("Limited and waiting for an answer", todayReset, guard, ME, true);
+  }
   if (readmeDemo) {
     readmeSessionId = db.code[db.code.length - 1].id;
     Object.assign(db.models[0], { modelId: "qwen3-coder", displayName: "Qwen3 Coder" });
@@ -1319,6 +1395,10 @@ export function install() {
   if (harnessDemo) {
     seed("/home/demo/Projects/uploads", "Claude Code replay", 5, "edit");
     harnessSessionId = db.code[db.code.length - 1].id;
+  }
+  if (toolsDemo) {
+    seed("/home/demo/Projects/uploads", "Tool run times", 1, "edit");
+    toolsSessionId = db.code[db.code.length - 1].id;
   }
   if (meshDemo) {
     // The phone already built its mesh in phoneMesh(). Rebuilding it here would
@@ -1467,7 +1547,17 @@ export function install() {
           Object.assign(m, { modelId: i.modelId, displayName: i.displayName || m.displayName, vision: i.vision ?? m.vision, contextWindow: i.contextWindow !== undefined ? i.contextWindow : m.contextWindow, params: i.params ?? m.params });
           return m;
         }
-        case "delete_model": db.models = db.models.filter((m) => m.id !== a.id); return null;
+        case "model_session_usage": {
+          const on = db.code.filter((s) => s.modelRef === a.id && (s.agent === "patchbay" || s.agent === "grok"));
+          return { total: on.length, archived: on.filter((s) => s.archivedAt).length };
+        }
+        case "delete_model": {
+          const on = db.code.filter((s) => s.modelRef === a.id && (s.agent === "patchbay" || s.agent === "grok"));
+          if (on.length && !db.models.some((m) => m.id === a.replacementId && m.id !== a.id)) throw "Pick another model to move to first.";
+          for (const s of on) s.modelRef = a.replacementId as string;
+          db.models = db.models.filter((m) => m.id !== a.id);
+          return null;
+        }
         case "get_preferences": return { ...JSON.parse(db.settings.preferences ?? "{}"), backend: "app" };
         case "set_preferences": {
           const p = a.prefs as {
@@ -1855,12 +1945,12 @@ export function install() {
         case "code_is_running": return false;
         case "code_history": return null;
         case "code_live":
-          return Object.fromEntries(
+          return { ...demoLimits, ...Object.fromEntries(
             [...fakeRunning].map((id) => [
               id,
               { status: "ready", busy: fakeTurns.has(id), permissions: [], questions: [], stalled: false, last: Date.now() },
             ]),
-          );
+          ) };
         case "code_start": {
           const csid = a.id as string;
           fakeRunning.add(csid);
@@ -2119,7 +2209,14 @@ export function install() {
             }),
           };
         }
-        case "list_library_roles": return [...db.libraryRoles].sort((x, y) => x.name.localeCompare(y.name));
+        case "list_library_roles": {
+          // `?oldHost`: the phone's computer runs a version without these commands.
+          if (phoneApp && new URLSearchParams(location.search).has("oldHost")) {
+            throw "Update Patchbay on the computer this phone is connected to. Its version can't set roles from a phone.";
+          }
+          const roles = [...db.libraryRoles].sort((x, y) => x.name.localeCompare(y.name));
+          return phoneApp ? roles.map(({ prompt: _p, updatedAt: _u, ...r }) => r) : roles;
+        }
         case "save_library_role": {
           const r: LibraryRole = { id: (a.id as string | null) ?? id(), name: (a.name as string).trim(), prompt: a.prompt as string, takeover: !!a.takeover, agent: (a.agent as LibraryRole["agent"]) ?? null, modelRef: (a.modelRef as string | null) ?? null, updatedAt: now() };
           if (!r.name) throw new Error("name is required");
@@ -2434,6 +2531,10 @@ export function install() {
         case "code_attach": {
           const s = db.code.find((x) => x.id === a.id);
           if (s?.hostNode === "n-old") return { running: false, busy: false, events: [], offline: true };
+          if (a.id === toolsSessionId) {
+            setTimeout(() => fakeReady(a.id as string, true), 50);
+            return { running: true, busy: true, events: fakeToolsEvents() };
+          }
           // An agent this fake started keeps running, so opening its session again just attaches.
           if (fakeRunning.has(a.id as string)) return { running: true, busy: false, events: [] };
           setTimeout(() => codeEmit(a.id as string, { type: "status", state: "ready", message: null }), 50);
@@ -2571,6 +2672,7 @@ export function install() {
         case "remote_live": {
           const [working, waiting] = db.code;
           return {
+            ...demoLimits,
             [working.id]: { status: "ready", busy: true, permissions: [], last: now() },
             [waiting.id]: { status: "ready", busy: false, permissions: ["r-demo"], last: now() },
           };

@@ -840,6 +840,60 @@ mod tests {
         assert_eq!(fx.state.db.get_code_session(&own.id).unwrap().unwrap().model_ref.as_deref(), Some(CG_MODEL));
     }
 
+    /// Deleting a model with a ChatGPT replacement: each session here passes the fence and is recorded, stopped and
+    /// archived ones too; a fenced or a remote one keeps the model (pb-20261223-05).
+    #[tokio::test]
+    async fn delete_model_moves_sessions_to_chatgpt_only_through_the_fence() {
+        let fx = fixture("cg-delete-model");
+        let db = &fx.state.db;
+        let chans: api::ChanFactory = Arc::new(|_| None);
+        let delete = || api::call(&fx.state, Caller::Desktop, "delete_model", json!({ "id": KEY_MODEL, "replacementId": CG_MODEL }), &chans);
+        let stopped = fx.create(Caller::Desktop, KEY_MODEL).await.unwrap().id;
+        let archived = fx.create(Caller::Desktop, KEY_MODEL).await.unwrap().id;
+        db.set_code_session_archived(&archived, true).unwrap();
+        let on_key = Some((None, Some(KEY_MODEL.to_owned())));
+        let unchanged = |why: &str| {
+            assert!(db.get_model(KEY_MODEL).unwrap().is_some(), "{why}");
+            assert_eq!(db.chatgpt_models(&stopped).unwrap(), on_key, "{why}");
+            assert_eq!(db.chatgpt_models(&archived).unwrap(), on_key, "{why}");
+        };
+
+        // An agent made this one.
+        let fenced = fx.create(Caller::Desktop, KEY_MODEL).await.unwrap().id;
+        db.set_code_session_created_by(&fenced, "desk-1").unwrap();
+        db.set_code_session_archived(&fenced, true).unwrap();
+        let e = delete().await.unwrap_err().0;
+        assert!(e.contains(FENCED) && e.contains(&fenced), "{e}");
+        unchanged("fenced");
+        db.delete_code_session(&fenced).unwrap();
+
+        // Another computer hosts this one, archived or not.
+        let far = fx.create(Caller::Desktop, KEY_MODEL).await.unwrap().id;
+        db.with_conn(|c| c.execute("UPDATE code_sessions SET host_node = 'far-node' WHERE id = ?1", [&far])).unwrap();
+        for archive in [false, true] {
+            db.set_code_session_archived(&far, archive).unwrap();
+            let e = delete().await.unwrap_err().0;
+            assert!(e.contains("ChatGPT") && e.contains("far-node") && e.contains(&far) && !e.contains(&stopped), "{e}");
+            unchanged("remote");
+        }
+        db.delete_code_session(&far).unwrap();
+
+        // Working: refused by the busy check, whatever was already moved goes back.
+        let _rx = fx.state.code.attach_test_agent(&stopped);
+        fx.state.code.set_busy(&stopped, true);
+        let e = delete().await.unwrap_err().0;
+        assert!(e.contains(BUSY), "{e}");
+        unchanged("busy");
+        fx.state.code.set_busy(&stopped, false);
+        drop(_rx);
+
+        delete().await.unwrap();
+        assert!(db.get_model(KEY_MODEL).unwrap().is_none());
+        for id in [&stopped, &archived] {
+            assert_eq!(db.chatgpt_models(id).unwrap(), Some((Some(CG_MODEL.into()), Some(CG_MODEL.into()))));
+        }
+    }
+
     // ---- point (b): the credential choke point ----
 
     #[tokio::test]
@@ -1143,12 +1197,14 @@ mod tests {
     #[tokio::test]
     async fn a_plan_limit_stops_with_the_usage_link_after_one_request() {
         let fx = fixture("cg-429");
-        let (origin, seen) = serve(vec![status("429 Too Many Requests"), ok_reply()]).await;
+        let (origin, seen) = serve(vec![status("429 Too Many Requests\r\nRetry-After: 600"), ok_reply()]).await;
         let (host, _) = host_at(&fx, &origin, fake(vec![Ok("tok-1".into())])).await;
         let mc = host.model_client(&crate::code::grok_config::model_key(CG_MODEL)).await.unwrap();
         assert_eq!(mc.client.config.max_retries, 0, "the client's own 429 backoff never runs");
         let e = step(&host).await.unwrap_err();
         assert_eq!(e.message, patchbay_agent::CHATGPT_PLAN_LIMIT);
+        assert_eq!((e.error_kind(), e.retryable), (Some("rate_limit"), false));
+        assert!(e.resets_at().is_some(), "the time the server stated is kept");
         assert_eq!(seen.lock().unwrap().len(), 1, "exactly one request");
     }
 

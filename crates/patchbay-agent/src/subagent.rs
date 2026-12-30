@@ -13,10 +13,9 @@ use patchbay_llm::{Message, Part, Request, Role, SystemBlock};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::prompt;
+use crate::{compact, prompt};
 use crate::prompts::Prompts;
 use crate::session::Session;
-use crate::store::Entry;
 use crate::tools::Registry;
 use crate::turn;
 
@@ -159,6 +158,7 @@ impl Status {
 }
 
 /// A git worktree a subagent works in, so its edits stay apart from the main checkout.
+#[derive(Clone)]
 pub struct Worktree {
     pub path: PathBuf,
     pub branch: String,
@@ -239,6 +239,8 @@ pub struct Agents {
     notes: Mutex<Vec<Note>>,
     wake: Notify,
     next: AtomicU64,
+    /// Held while `status.json` is written; `true` once the session has ended.
+    status_closed: Mutex<bool>,
 }
 
 impl Agents {
@@ -328,7 +330,27 @@ impl Agents {
 
     /// Write every subagent's state to `path`, for anyone looking from outside the app.
     pub fn write_status(&self, path: &Path) {
-        let agents = self.status();
+        self.save_status(path, false);
+    }
+
+    /// Write the state the subagents have once their session has ended, and nothing after it: the
+    /// tasks around a stopped run do not hold the session, so they may not get to report the end,
+    /// and the file may soon belong to a process that has loaded the session again.
+    pub fn close_status(&self, path: &Path) {
+        self.save_status(path, true);
+    }
+
+    fn save_status(&self, path: &Path, end: bool) {
+        let mut closed = self.status_closed.lock().unwrap();
+        if *closed {
+            return;
+        }
+        *closed = end;
+        let mut agents = self.status();
+        for a in agents.iter_mut().filter(|a| end && a["status"] == Status::Running.label()) {
+            a["status"] = Status::Stopped.label().into();
+            a["worktree"] = serde_json::Value::Null;
+        }
         if agents.is_empty() {
             return;
         }
@@ -343,7 +365,6 @@ impl Agents {
         }
     }
 
-    /// Stop every running background subagent.
     /// Stop every running background subagent. A run that ignores its cancel token is
     /// aborted: it holds its parent session, and with it the parent's MCP child set.
     pub fn stop_background(&self) {
@@ -375,12 +396,6 @@ pub fn notes_part(notes: &[Note], p: Prompts) -> Option<Part> {
     Some(Part::Text(prompt::reminder(&p.msg("notes_intro", &[("body", &body.join("\n\n"))]))))
 }
 
-/// Add a message to a subagent's history and to its transcript on disk.
-pub async fn record(child: &Session, m: Message) {
-    child.store.append(&Entry::Msg { m: m.clone() });
-    child.state.lock().await.messages.push(m);
-}
-
 /// Run the agent until it answers without asking for tools; returns its report. Messages left in
 /// its inbox (and the one that started this run, already in its history) are read as it goes.
 pub async fn run(parent: &Arc<Session>, agent: &Arc<SubAgent>, cancel: &CancellationToken) -> Result<String, String> {
@@ -390,6 +405,7 @@ pub async fn run(parent: &Arc<Session>, agent: &Arc<SubAgent>, cancel: &Cancella
     let mut cut_offs = 0;
     // The text it wrote beside its tool calls: what it reports if the step limit stops it.
     let mut progress: Vec<String> = Vec::new();
+    let mut retried_too_large = false;
     for _ in 0..parent.host.settings().limits.subagent_max_steps.max(1) {
         let inbox: Vec<String> = std::mem::take(&mut *agent.inbox.lock().unwrap());
         if !inbox.is_empty() {
@@ -397,10 +413,14 @@ pub async fn run(parent: &Arc<Session>, agent: &Arc<SubAgent>, cancel: &Cancella
                 Role::User,
                 inbox.into_iter().map(|m| Part::Text(parent.prompts().msg("inbox", &[("text", &m)]))).collect(),
             );
-            record(child, msg).await;
+            child.record(msg).await;
         }
         let (model_id, messages) = {
-            let st = child.state.lock().await;
+            let budget = parent.host.settings().limits.image_budget_bytes;
+            let mut st = child.state.lock().await;
+            if budget > 0 {
+                compact::evict_old_images(&mut st.messages, budget);
+            }
             (st.model_id.clone(), st.messages.clone())
         };
         let mc = parent.model_client(&model_id).await?;
@@ -417,7 +437,25 @@ pub async fn run(parent: &Arc<Session>, agent: &Arc<SubAgent>, cancel: &Cancella
         turn::use_native_search(parent.host.as_ref(), &model_id, &agent.registry, &mut request);
         live.step();
         live.set("waiting for the model");
-        let response = match client.complete(&request, cancel, |_| live.touch()).await {
+        let mut result = client.complete(&request, cancel, |_| live.touch()).await;
+        if !retried_too_large && matches!(&result, Err(e) if !e.cancelled && e.is_request_too_large()) {
+            let dropped_media = {
+                let mut st = child.state.lock().await;
+                let trimmed = compact::drop_media(std::mem::take(&mut request.messages));
+                if trimmed != st.messages {
+                    st.messages = compact::strip_reasoning(trimmed);
+                    request.messages = st.messages.clone();
+                    true
+                } else {
+                    false
+                }
+            };
+            if dropped_media {
+                retried_too_large = true;
+                result = client.complete(&request, cancel, |_| live.touch()).await;
+            }
+        }
+        let response = match result {
             Ok(r) => r,
             Err(e) if e.cancelled => return Err("stopped".into()),
             Err(e) => return Err(format!("the subagent failed: {e}")),
@@ -437,12 +475,12 @@ pub async fn run(parent: &Arc<Session>, agent: &Arc<SubAgent>, cancel: &Cancella
         let calls: Vec<_> = response.message.tool_calls().cloned().collect();
         let cut_off = turn::cut_off_call(&calls, &response.stop);
         let text = response.message.text();
-        record(child, response.message).await;
+        child.record(response.message).await;
         if calls.is_empty() {
             // Cut off by the output token limit: ask for the rest, a few times at most.
             if cut && cut_offs <= turn::MAX_CUT_OFF_CONTINUES {
                 let note = prompt::reminder(&parent.prompts().msg("cut_off_reply", &[]));
-                record(child, Message::with_parts(Role::User, vec![Part::Text(note)])).await;
+                child.record(Message::with_parts(Role::User, vec![Part::Text(note)])).await;
                 continue;
             }
             // A message that arrived while it was answering gets an answer too.
@@ -457,7 +495,7 @@ pub async fn run(parent: &Arc<Session>, agent: &Arc<SubAgent>, cancel: &Cancella
         live.set(format!("running {}", calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")));
         let results = turn::execute(child, &agent.registry, calls, cut_off, cancel, "↳ ").await;
         live.touch();
-        record(child, Message::with_parts(Role::User, results.into_iter().map(Part::ToolResult).collect())).await;
+        child.record(Message::with_parts(Role::User, results.into_iter().map(Part::ToolResult).collect())).await;
         if cancel.is_cancelled() {
             return Err("stopped".into());
         }

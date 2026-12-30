@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { api, errorText, type AgentPromptPreview, type PromptSection } from "../lib/ipc";
 import { useStore } from "../lib/store";
+import { copyText } from "../components/CopyButton";
 import { Toggle } from "../components/Toggle";
 import { LongText, Row } from "./PreferencesPage";
 import { input } from "./ProviderPage";
@@ -159,10 +160,7 @@ export function AgentPromptPage() {
               .filter((s) => s.enabled)
               .map((s) => s.text)
               .join("\n\n");
-            navigator.clipboard.writeText(text).then(
-              () => setToast("Copied the system prompt"),
-              () => setToast("Could not copy"),
-            );
+            void copyText(text).then((ok) => ok && setToast("Copied the system prompt"));
           }}
         >
           Copy full prompt

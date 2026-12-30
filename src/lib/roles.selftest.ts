@@ -5,7 +5,8 @@
  * restart is blocked (with a reason) once the role is deleted, and the confirm text says the CURRENT
  * role text is used. Also scans the shipped example roles for references to one user's local setup.
  */
-import { LABEL_ONLY_WARNING, effectiveAgent, effectiveModel, restartBlocked, roleChangeMode, restartBody, staleModelRef, takeoverCandidates, takeoverLabel } from "./roles.ts";
+import { readFileSync } from "node:fs";
+import { LABEL_ONLY_WARNING, effectiveAgent, effectiveModel, offersSetRole, phoneHasFullAccess, restartBlocked, roleChangeMode, restartBody, sessionModelRemoved, staleModelRef, takeoverArg, takeoverCandidates, takeoverLabel } from "./roles.ts";
 import { ROLE_TEMPLATES } from "./roleTemplates.ts";
 import type { CodeSession, LibraryRole } from "./ipc.ts";
 
@@ -36,6 +37,21 @@ assert(effectiveModel(false, null, role, "pb-default") === "pb-default", "a role
 assert(staleModelRef("pb-gone", [{ id: "pb-m1" }]), "a stale saved model is detected");
 assert(!staleModelRef("pb-m1", [{ id: "pb-m1" }]) && !staleModelRef(null, []), "a known or absent model is not stale");
 
+// pb-20261223-06: a stopped session on a removed model asks for another; anything uncertain never blocks sending.
+const kept = [{ id: "m1" }];
+const gone = { modelRef: "gone", hostNode: "here" };
+assert(sessionModelRemoved(gone, { status: "idle" }, kept, "here"), "a stopped session on a removed model is caught");
+assert(sessionModelRemoved(gone, { status: "exited" }, kept, "here"), "so is one whose agent exited");
+assert(sessionModelRemoved({ ...gone, hostNode: null }, { status: "idle" }, kept, undefined), "a session outside a mesh is local");
+assert(!sessionModelRemoved({ ...gone, modelRef: "m1" }, { status: "idle" }, kept, "here"), "a session on a known model is fine");
+assert(!sessionModelRemoved({ ...gone, modelRef: null }, { status: "idle" }, kept, "here"), "a session with no saved model is not blocked");
+assert(!sessionModelRemoved(gone, { status: "idle" }, [], "here"), "nothing is said while the catalog loads");
+assert(!sessionModelRemoved(gone, undefined, kept, "here"), "nothing is said before the session's state is known");
+assert(!sessionModelRemoved(gone, { status: "idle", placeholder: true }, kept, "here"), "a placeholder may be a running agent");
+assert(!sessionModelRemoved(gone, { status: "ready" }, kept, "here"), "a running agent is not blocked");
+assert(!sessionModelRemoved(gone, { status: "idle" }, kept, "elsewhere"), "another computer's session is that computer's call");
+assert(!sessionModelRemoved(gone, { status: "idle" }, kept, undefined), "an unknown host is not judged before the mesh loads");
+
 // Source: David's rule (2026-12-05): shipped role text names only Patchbay features and generic tools. The classes
 // (home paths, skills dirs, skill files, numbered standards, local command wrappers) are the Rust scan's in
 // src-tauri/src/teams.rs `assert_portable_shipped_text`, which also scans these files; this is the cheap early check.
@@ -47,6 +63,11 @@ for (const t of ROLE_TEMPLATES) {
 console.log("roles selftest ok");
 
 // pb-20261216-15: the takeover option text separates same-titled sessions by folder, age and (remote) computer.
+assert(takeoverArg({ takeover: true }, "a") === "a", "a takeover role names its predecessor");
+assert(takeoverArg({ takeover: true }, "") === null, "nobody is null");
+assert(takeoverArg({ takeover: false }, "a") === null, "a plain role never names one");
+assert(takeoverArg(undefined, "a") === null, "no role, no predecessor");
+
 const lab = (cwd: string, host?: string | null) => takeoverLabel({ title: "Fix bug", cwd }, "5 minutes ago", host);
 assert(lab("/Users/x/patchbay") === "Fix bug · patchbay · 5 minutes ago", `basename and age: ${lab("/Users/x/patchbay")}`);
 assert(lab("/Users/x/other/") !== lab("/Users/x/patchbay"), "same title, different folder differs");
@@ -68,3 +89,23 @@ assert(roleChangeMode({ entries: [], status: "starting" }) === "label", "startin
 assert(roleChangeMode({ entries: [], busy: false, queued: [], status: "ready", earlier: null }) === "apply", "idle empty session applies");
 assert(roleChangeMode({ entries: [{ kind: "image", from: "user" }] }) === "label", "replayed user image is a turn");
 assert(roleChangeMode({ entries: [{ kind: "image" }] }) === "apply", "agent image is not a turn");
+
+// pb-20261223-04: "Set role…" and the phone's role picker, by access level. Only an explicit "full" counts.
+const phoneMenu = (mesh: { fullAccess?: boolean; gateway?: string | null } | null, over: Partial<Parameters<typeof offersSetRole>[0]> = {}) =>
+  offersSetRole({ phone: true, desktop: false, local: false, archived: false, hostNode: "gw", mesh, ...over });
+assert(phoneMenu({ fullAccess: true, gateway: "gw" }), "a full-access phone is offered Set role on its computer's session");
+assert(!phoneMenu({ fullAccess: false, gateway: "gw" }), "a limited phone or an observer is not");
+assert(!phoneMenu({ gateway: "gw" }) && !phoneMenu(null), "unknown access is not full");
+assert(!phoneMenu({ fullAccess: "yes" as unknown as boolean, gateway: "gw" }), "nor is anything but true");
+assert(!phoneMenu({ fullAccess: true, gateway: "gw" }, { hostNode: "other" }), "a session on another computer: set it there");
+assert(!phoneMenu({ fullAccess: true, gateway: null }, { hostNode: null }), "not connected");
+assert(!phoneMenu({ fullAccess: true, gateway: "gw" }, { archived: true }), "archived");
+assert(!phoneMenu({ fullAccess: false, gateway: "gw" }, { desktop: true, local: true }), "a phone is judged as a phone whatever flags its list passes");
+const deskMenu = (over: Partial<Parameters<typeof offersSetRole>[0]>) =>
+  offersSetRole({ phone: false, desktop: true, local: true, archived: false, hostNode: "me", mesh: null, ...over });
+assert(deskMenu({}) && !deskMenu({ local: false }) && !deskMenu({ teamRole: "lead" }) && !deskMenu({ archived: true }), "the desktop's rule is unchanged");
+assert(phoneHasFullAccess({ fullAccess: true }) && !phoneHasFullAccess({}) && !phoneHasFullAccess(undefined), "full access is explicit");
+const srcOf = (rel: string) => readFileSync(new URL(rel, import.meta.url), "utf8");
+assert(/if \(offersSetRole\([^\n]*\n\s*actions\.push\(\{ label: "Set role…"/.test(srcOf("./itemActions.ts")), "the menu item is behind offersSetRole");
+assert(srcOf("../remote/NewSession.tsx").includes("{mayPickRole && (roles.length > 0 || rolesErr) && ("), "the phone's role picker is behind full access");
+console.log("roles selftest: phone access ok");

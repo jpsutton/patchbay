@@ -1,10 +1,38 @@
-import type { AgentId, CodeSession, LibraryRole, Model } from "./ipc";
+import type { AgentId, CodeSession, LibraryRole, MeshStatus, Model, RoleChoice } from "./ipc";
+
+/** Whether this phone has full access. Only an explicit yes counts: unknown or missing is no. The host decides; this only hides. */
+export function phoneHasFullAccess(mesh: Pick<MeshStatus, "fullAccess"> | null | undefined): boolean {
+  return mesh?.fullAccess === true;
+}
+
+/**
+ * Whether a session's menu offers "Set role…". On a computer: its own sessions. On a phone: full access,
+ * and a session on the computer it is connected to. Never an archived session or a team seat (the team sets that role).
+ */
+export function offersSetRole(o: {
+  phone: boolean;
+  desktop: boolean;
+  local: boolean;
+  archived: boolean;
+  teamRole?: string;
+  hostNode?: string | null;
+  mesh: Pick<MeshStatus, "fullAccess" | "gateway"> | null;
+}): boolean {
+  if (o.archived || o.teamRole) return false;
+  if (!o.phone) return o.desktop && o.local;
+  return phoneHasFullAccess(o.mesh) && !!o.mesh?.gateway && o.hostNode === o.mesh.gateway;
+}
 
 /** Sessions a takeover role may replace: the user's own, running (not archived), never the new session itself. */
 export function takeoverCandidates(sessions: CodeSession[], selfId?: string): CodeSession[] {
   return sessions
     .filter((s) => s.archivedAt == null && s.id !== selfId)
     .sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+/** The predecessor to send with a role's text: only a takeover role names one, and "" is nobody. */
+export function takeoverArg(role: Pick<LibraryRole, "takeover"> | undefined, picked: string): string | null {
+  return role?.takeover && picked ? picked : null;
 }
 
 /** One line that tells similar titles apart: title · folder basename · age, plus the computer when the session runs elsewhere. */
@@ -64,7 +92,7 @@ export function restartBody(role: LibraryRole): string {
 export function effectiveAgent(
   touched: boolean,
   chosen: AgentId | null,
-  role: LibraryRole | undefined,
+  role: RoleChoice | undefined,
   usable: AgentId[],
   fallback: AgentId | null,
 ): AgentId | null {
@@ -79,7 +107,7 @@ export function effectiveAgent(
 export function effectiveModel(
   touched: boolean,
   chosen: string | null,
-  role: LibraryRole | undefined,
+  role: RoleChoice | undefined,
   fallback: string | null,
 ): string | null {
   if (touched) return chosen;
@@ -89,4 +117,20 @@ export function effectiveModel(
 /** A saved model id that no longer exists: it stays visible and cannot be started. */
 export function staleModelRef(modelRef: string | null, models: Pick<Model, "id">[]): boolean {
   return !!modelRef && !models.some((m) => m.id === modelRef);
+}
+
+/**
+ * A stopped session whose catalog model was removed: it cannot start until another is picked. False
+ * while that is not certain: the catalog or the mesh state has not loaded (`models` empty, `nodeId`
+ * undefined), another computer runs the session and knows its own catalog, or the agent still runs.
+ */
+export function sessionModelRemoved(
+  session: Pick<CodeSession, "modelRef" | "hostNode">,
+  state: { status: string; placeholder?: boolean } | undefined,
+  models: Pick<Model, "id">[],
+  nodeId: string | null | undefined,
+): boolean {
+  if (!state || state.placeholder || (state.status !== "idle" && state.status !== "exited")) return false;
+  if (session.hostNode && session.hostNode !== nodeId) return false;
+  return models.length > 0 && staleModelRef(session.modelRef, models);
 }

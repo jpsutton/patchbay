@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
-import { AGENT_LABELS, api, type LibraryRole } from "../lib/ipc";
+import { AGENT_LABELS, api, errorText, type RoleChoice } from "../lib/ipc";
+import { isRemoteApp } from "../lib/platform";
 import { useStore } from "../lib/store";
-import { LABEL_ONLY_WARNING, roleChangeMode } from "../lib/roles";
+import { LABEL_ONLY_WARNING, roleChangeMode, takeoverArg } from "../lib/roles";
 import { XIcon } from "../components/icons";
+import { TakeoverSelect } from "../components/TakeoverSelect";
 
 /**
  * "Set role…" from a session's menu (pb-20261216-18). A session with no messages gets the role's
@@ -12,18 +14,26 @@ export function SetRoleDialog() {
   const id = useStore((s) => s.roleSessionId);
   const session = useStore((s) => s.codeSessions.find((x) => x.id === s.roleSessionId) ?? null);
   const state = useStore((s) => (s.roleSessionId ? s.code[s.roleSessionId] : undefined));
-  const [roles, setRoles] = useState<LibraryRole[]>([]);
+  const [roles, setRoles] = useState<RoleChoice[]>([]);
+  const [err, setErr] = useState<string | null>(null);
   const [pick, setPick] = useState("");
+  const [takesOver, setTakesOver] = useState("");
   const [busy, setBusy] = useState(false);
   const close = () => useStore.getState().setRoleSessionId(null);
 
   useEffect(() => {
     if (!id) return;
     let live = true;
+    setTakesOver("");
+    setErr(null);
     setPick(useStore.getState().codeSessions.find((x) => x.id === id)?.roleId ?? "");
-    api.listLibraryRoles().then(
+    api.listRoleChoices().then(
       (r) => live && setRoles(r),
-      () => live && setRoles([]),
+      (e) => {
+        if (!live) return;
+        setRoles([]);
+        setErr(errorText(e));
+      },
     );
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") useStore.getState().setRoleSessionId(null);
@@ -39,9 +49,6 @@ export function SetRoleDialog() {
   const mode = roleChangeMode(state);
   const clearing = pick === "";
   const unchanged = pick === (session.roleId ?? "");
-  // A takeover role needs a predecessor block that this dialog cannot supply, so it is not offered
-  // when the role text would be sent. Label-only, and the current role, stay visible.
-  const offered = roles.filter((r) => mode === "label" || !r.takeover || r.id === session.roleId);
   const picked = roles.find((r) => r.id === pick);
   const otherAgent = mode === "apply" && picked?.agent && picked.agent !== session.agent ? picked.agent : null;
 
@@ -50,23 +57,24 @@ export function SetRoleDialog() {
     // Decided now, not at render: a turn may have started since the dialog opened.
     const now = roleChangeMode(st.code[id]);
     const role = roles.find((r) => r.id === pick);
-    if (!clearing && now === "apply" && role?.takeover) {
-      st.setToast("A takeover role cannot be applied here. Start a new session with it instead.");
-      return;
-    }
     setBusy(true);
     try {
       if (clearing || now === "label") await api.setSessionRole(id, clearing ? null : pick);
-      else await api.applySessionRole(id, pick, null);
+      else await api.applySessionRole(id, pick, takeoverArg(role, takesOver));
       await st.refreshCodeSessions();
       st.setToast(clearing ? "Role cleared" : now === "label" ? "Role label changed. Nothing was sent." : "Role applied");
       close();
     } catch (e) {
-      st.setToast(`Could not set the role: ${e instanceof Error ? e.message : String(e)}`);
+      st.setToast(`Could not set the role: ${errorText(e)}`);
     } finally {
       setBusy(false);
     }
   };
+
+  // A finger needs 44 px; a mouse keeps the compact sizes.
+  const touch = isRemoteApp();
+  const selectCls = `w-full min-w-0 rounded-md border border-border bg-panel px-2 text-fg ${touch ? "h-11 text-[15px]" : "py-1.5 text-sm"}`;
+  const buttonCls = `rounded-md ${touch ? "h-11 px-4 text-[15px]" : "px-3 py-1.5 text-sm"}`;
 
   return (
     <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]" onClick={close}>
@@ -74,13 +82,13 @@ export function SetRoleDialog() {
         role="dialog"
         aria-modal="true"
         aria-label="Set role"
-        className="flex w-[min(460px,94vw)] flex-col gap-3 rounded-2xl border border-border bg-raised p-4 shadow-float sm:p-5"
+        className="flex max-h-full w-full max-w-[460px] flex-col gap-3 overflow-y-auto overscroll-contain break-words rounded-2xl border border-border bg-raised p-4 shadow-float sm:p-5"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center gap-2">
           <div className="min-w-0 flex-1 truncate text-sm font-semibold">Set role: {session.title}</div>
           <button
-            className="flex h-7 w-7 items-center justify-center rounded-md text-muted hover:bg-panel-2 hover:text-fg"
+            className={`flex ${touch ? "h-11 w-11" : "h-7 w-7"} shrink-0 items-center justify-center rounded-md text-muted hover:bg-panel-2 hover:text-fg`}
             onClick={close}
             aria-label="Close"
             title="Close"
@@ -89,21 +97,41 @@ export function SetRoleDialog() {
           </button>
         </div>
         <select
-          className="rounded-md border border-border bg-panel px-2 py-1.5 text-sm"
+          className={`shrink-0 ${selectCls}`}
           value={pick}
-          onChange={(e) => setPick(e.target.value)}
+          onChange={(e) => {
+            setPick(e.target.value);
+            setTakesOver("");
+          }}
           aria-label="Role"
         >
           <option value="">No role</option>
-          {offered.map((r) => (
+          {roles.map((r) => (
             <option key={r.id} value={r.id}>
               {r.name}
             </option>
           ))}
         </select>
+        {err && (
+          <div role="alert" className="text-xs text-danger">
+            {err}
+          </div>
+        )}
+        {mode === "apply" && picked?.takeover && !unchanged && (
+          <label className="flex flex-col gap-1 text-xs text-muted">
+            Takes over from
+            <TakeoverSelect
+              className={selectCls}
+              value={takesOver}
+              onChange={setTakesOver}
+              selfId={id}
+            />
+          </label>
+        )}
         {mode === "label" ? (
           <div role="note" className="rounded-md border border-border bg-panel-2 p-2 text-xs text-fg">
             {LABEL_ONLY_WARNING}
+            {touch && " That is offered on the computer, not on a phone."}
           </div>
         ) : (
           <div className="text-xs text-muted">This session has no messages yet. The role's text is sent as its first message.</div>
@@ -114,11 +142,11 @@ export function SetRoleDialog() {
           </div>
         )}
         <div className="flex justify-end gap-2">
-          <button className="rounded-md px-3 py-1.5 text-sm text-muted hover:bg-panel-2 hover:text-fg" onClick={close}>
+          <button className={`${buttonCls} text-muted hover:bg-panel-2 hover:text-fg`} onClick={close}>
             Cancel
           </button>
           <button
-            className="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50"
+            className={`${buttonCls} bg-accent font-medium text-white disabled:opacity-50`}
             disabled={busy || unchanged}
             onClick={save}
           >

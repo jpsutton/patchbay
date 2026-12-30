@@ -36,7 +36,7 @@ under the sandbox data dir when needed).
 
 ## Standing rules
 
-- No push/PR from workers unless ordered. Stage explicit paths only; never `skills/` or `target-review/`. Do not edit `docs/model-registry/` for ordinary lane work (public-exposure scrub commits may touch it if ordered).
+- No push/PR from workers unless ordered. Stage explicit paths only; never `skills/` or `target-review/`.
 - Sandbox only: `patchbayd --data-dir <data-dir>`, team folder under a temp sandbox project, worktrees under that project's `.trees`.
   - Build daemon with `--no-default-features --features web` into `CARGO_TARGET_DIR=<repo>/src-tauri/target-teams-live` (or the seat's reused target).
   - Serve on loopback with `--ui-dir` pointing at a built UI dir.

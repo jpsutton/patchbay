@@ -113,16 +113,17 @@ export function ContextMenu({
 }
 
 /** A phone's bottom sheet of actions, opened by holding a row. */
-export function ActionSheet({ title, actions, onClose }: { title: string; actions: ItemAction[]; onClose: () => void }) {
+export function ActionSheet({ title, detail, actions, onClose }: { title: string; detail?: string; actions: ItemAction[]; onClose: () => void }) {
   return (
     <div className="fixed inset-0 z-[60] flex flex-col justify-end bg-black/45" onClick={onClose}>
       <div
         role="menu"
-        aria-label={title}
+        aria-label={detail ? `${title}. ${detail}` : title}
         className="rounded-t-2xl border-t border-border bg-raised px-2 pb-[calc(env(safe-area-inset-bottom)+8px)] pt-2"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="truncate px-3 pb-2 pt-1 text-[13px] text-muted">{title}</div>
+        {detail && <p className="px-3 pb-2 text-[13px] text-muted">{detail}</p>}
         {actions.map((a) => (
           <button
             key={a.label}

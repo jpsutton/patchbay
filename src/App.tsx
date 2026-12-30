@@ -16,9 +16,9 @@ import {
   type Preferences,
   type Provider,
 } from "./lib/ipc";
-import { codeEventArrived, remoteHost, resyncRemoteCode, useStore, type Mode } from "./lib/store";
+import { codeEventArrived, hideNarrowSidebar, remoteHost, resyncRemoteCode, useStore, type Mode } from "./lib/store";
 import { goBack, goForward, resetHistory, useHistory } from "./lib/history";
-import { isRemoteApp, isWeb } from "./lib/platform";
+import { isRemoteApp, isWeb, NARROW_WEB, opensWindows } from "./lib/platform";
 import { hasUsage } from "./lib/sessionUsage";
 import { liveNeedsYou } from "./lib/sessionLive";
 import { initZoom, zoomIn, zoomOut, zoomReset } from "./lib/zoom";
@@ -32,6 +32,7 @@ import { ScheduledPage } from "./scheduled/ScheduledPage";
 import { scheduledAvailable } from "./lib/scheduled";
 import { CodeSidebar } from "./code/CodeSidebar";
 import { ConfirmDialog } from "./components/ConfirmDialog";
+import { ManualCopyDialog } from "./components/ManualCopyDialog";
 import { ResumePickerDialog } from "./components/ResumePickerDialog";
 import { QuitWaitDialog } from "./components/QuitWaitDialog";
 import { SessionInfoDialog } from "./code/SessionInfoDialog";
@@ -44,6 +45,7 @@ import { fmtShort, groupByDate, matchesQuery } from "./lib/format";
 import { ModelRing } from "./lib/cable";
 import { emitViewAction, focusComposer, focusSidebarSearch, isMac, isMod, keyLabel, paneShortcut, ViewActive } from "./lib/shortcuts";
 import { ScrollFade } from "./lib/useStickyScroll";
+import { overlayOwnsEscape } from "./lib/escape";
 import { notifyInBackground, openNotified, type NotifyTarget } from "./lib/notify";
 import { hasDeepLinkNavigated, openDeepLinkSession } from "./lib/deepLink";
 import { useDragRegion, useRoundedWindow } from "./components/WindowControls";
@@ -79,12 +81,38 @@ const SIDEBAR_MAX = 520;
 
 const loadSidebarWidth = () => loadWidth(SIDEBAR_WIDTH_KEY, SIDEBAR_DEFAULT, SIDEBAR_MIN, SIDEBAR_MAX);
 
+/** In a narrow browser window the sidebar starts hidden and hides again once it opened something. */
+function useNarrowSidebar() {
+  const chat = useStore((s) => s.activeConversationId);
+  const code = useStore((s) => s.activeCodeSessionId);
+  useEffect(() => {
+    if (!isWeb()) return;
+    const narrow = matchMedia(NARROW_WEB);
+    // The user's own choice, put back when the window is wide again. `setState`: not saved as theirs.
+    let wide: boolean | null = null;
+    const apply = () => {
+      if (narrow.matches) {
+        wide ??= useStore.getState().sidebarCollapsed;
+        useStore.setState({ sidebarCollapsed: true });
+      } else if (wide !== null) {
+        useStore.setState({ sidebarCollapsed: wide });
+        wide = null;
+      }
+    };
+    apply();
+    narrow.addEventListener("change", apply);
+    return () => narrow.removeEventListener("change", apply);
+  }, []);
+  useEffect(hideNarrowSidebar, [chat, code]);
+}
+
 /** New chat, or in Code a new session in the current folder (a folder picker when there is none). */
 function newThing() {
   const st = useStore.getState();
   if (st.mode === "chat") {
     st.selectConversation(null);
     st.setGbotPickerOpen(false);
+    hideNarrowSidebar();
     focusComposer();
     return;
   }
@@ -98,7 +126,7 @@ function useGlobalShortcuts() {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing) return;
       const st = useStore.getState();
-      const modal = st.settingsOpen || st.scheduledOpen || !!st.confirm || st.shortcutsOpen || st.paletteOpen || st.newSessionOpen;
+      const modal = st.settingsOpen || st.scheduledOpen || !!st.confirm || st.shortcutsOpen || st.paletteOpen || st.newSessionOpen || st.manualCopy !== null;
       // Back/forward: ⌘[ and ⌘] on macOS (Option+arrows move by word there), Alt+arrows elsewhere.
       const navBack = isMac ? isMod(e) && e.key === "[" : e.altKey && !e.ctrlKey && !e.metaKey && e.key === "ArrowLeft";
       const navFwd = isMac ? isMod(e) && e.key === "]" : e.altKey && !e.ctrlKey && !e.metaKey && e.key === "ArrowRight";
@@ -139,7 +167,7 @@ function useGlobalShortcuts() {
         if (k === "n" && !e.shiftKey) {
           e.preventDefault();
           newThing();
-        } else if (k === "n" && e.shiftKey) {
+        } else if (k === "n" && e.shiftKey && opensWindows()) {
           e.preventDefault();
           api.newWindow();
         } else if (k === "k" && !e.shiftKey) {
@@ -168,6 +196,8 @@ function useGlobalShortcuts() {
       // Fields with their own Esc (rename, search, message edit) keep it; the composer doesn't.
       const ownEsc = !!t && (t.tagName === "INPUT" || (t.tagName === "TEXTAREA" && !t.hasAttribute("data-composer")));
       if (e.key === "Escape" && !modal && !ownEsc && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        // This listener runs before an overlay's own, so the overlay is still in the DOM.
+        if (overlayOwnsEscape(document)) return;
         emitViewAction("stop");
       }
     };
@@ -175,7 +205,7 @@ function useGlobalShortcuts() {
     const onMouse = (e: MouseEvent) => {
       if (e.button !== 3 && e.button !== 4) return;
       const st = useStore.getState();
-      if (st.settingsOpen || st.confirm || st.shortcutsOpen || st.paletteOpen || st.newSessionOpen) return;
+      if (st.settingsOpen || st.confirm || st.shortcutsOpen || st.paletteOpen || st.newSessionOpen || st.manualCopy !== null) return;
       e.preventDefault();
       if (e.button === 3) goBack();
       else goForward();
@@ -209,6 +239,7 @@ function ConversationItem({ c }: { c: Conversation }) {
           await refreshConversations();
         }
         selectConversation(c.id);
+        hideNarrowSidebar();
       }}
       menu={(rename) => chatActions(c, { rename, desktop: true })}
       onTogglePin={async () => {
@@ -461,9 +492,7 @@ function AppMenu() {
             keys={useStore.getState().mode === "chat" ? "Mod+N" : undefined}
             onClick={run(() => {
               st.setMode("chat");
-              st.selectConversation(null);
-              st.setGbotPickerOpen(false);
-              focusComposer();
+              newThing();
             })}
           />
           {!isRemoteApp() && !isWeb() && (
@@ -476,7 +505,7 @@ function AppMenu() {
               })}
             />
           )}
-          {!isRemoteApp() && (
+          {opensWindows() && (
             <MenuItem
               label="New window"
               keys="Mod+Shift+N"
@@ -619,8 +648,10 @@ function SidebarList() {
   return (
     <div className="relative min-h-0 min-w-0 flex-1">
       <ScrollFade show={!atTop} />
+      {/* `relative`: contains the rows' absolutely positioned `sr-only` labels, which otherwise
+          escape the scroller and make the whole page scroll. */}
       <div
-        className={`flex h-full min-w-0 flex-col overflow-x-hidden overflow-y-auto pb-2 ${atTop ? "" : "fade-top"}`}
+        className={`relative flex h-full min-w-0 flex-col overflow-x-hidden overflow-y-auto pb-2 ${atTop ? "" : "fade-top"}`}
         onScroll={(e) => {
           // `overflow-x: hidden` still leaves the scroller scrollable horizontally: a wheel/trackpad
           // swipe, a focused child, or a programmatic scroll can set scrollLeft and shift the whole
@@ -729,6 +760,7 @@ export default function App() {
   } = st;
 
   useGlobalShortcuts();
+  useNarrowSidebar();
   useRoundedWindow();
   useUpdateChecks();
   const { available: update, installing } = useUpdate();
@@ -789,6 +821,7 @@ export default function App() {
     api.antigravityPlanLimits().then((l) => useStore.getState().setAntigravityPlanLimits(l), () => {});
     const unlisteners = [
       listen<CodeEnvelope>("code://event", (ev) => codeEventArrived(ev.payload)),
+      listen("code://live-changed", () => void useStore.getState().refreshCodeLive()),
       // Preferences saved from another window or browser tab on this backend.
       listen<Preferences>("prefs://changed", (ev) => useStore.getState().prefsSaved(ev.payload)),
       listen<PlanAccount[]>("code://plan-limits", (ev) => useStore.getState().setPlanAccounts(ev.payload)),
@@ -964,6 +997,7 @@ export default function App() {
       {settingsOpen && <Settings />}
       {scheduledOpen && !isWeb() && !isRemoteApp() && <ScheduledPage />}
       <ConfirmDialog />
+      <ManualCopyDialog />
       <ResumePickerDialog />
       <QuitWaitDialog />
       <SessionInfoDialog />

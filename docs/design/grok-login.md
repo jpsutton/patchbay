@@ -42,7 +42,7 @@ A report is requested once at start, after each model call, status update and fi
 
 ## Grok Build
 
-Grok attaches no session credential to a custom model's provider: a proxy-backed `[model_providers]` entry with no key answers 401 "no auth context". With `env_key` set to the access token it works, with no `auth.json` at all. So `grok_config.rs` gives a Grok-login provider the login's token as `PATCHBAY_KEY_<n>`, like a stored key, and `code_start_local` refreshes it just before the launch. The token lasts what is left of its lifetime; a session that outlives it gets 401s until the agent restarts.
+Grok attaches no session credential to a custom model's provider: a proxy-backed `[model_providers]` entry with no key answers 401 "no auth context". With `env_key` set to the access token it works, with no `auth.json` at all. So `grok_config.rs` gives a Grok-login provider the login's token as `PATCHBAY_KEY_<hash>` (named from the provider's id, auth mode and base URL), like a stored key, and `code_start_local` refreshes it just before the launch. The token lasts what is left of its lifetime; a session that outlives it gets 401s until the agent restarts.
 
 ## Not covered
 

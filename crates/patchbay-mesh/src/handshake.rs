@@ -8,7 +8,7 @@
 //! After the handshake, frames are Noise transport messages carrying JSON, fragmented to fit
 //! Noise's 64 KiB message limit.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use spake2::{Ed25519Group, Identity as SpakeId, Password, Spake2};
@@ -38,10 +38,13 @@ pub const MAX_MESSAGE: usize = 256 * 1024 * 1024;
 /// hostile gateway ever makes the observer drop the connection.
 pub const OBSERVER_MAX_MESSAGE: usize = 4 * 1024 * 1024;
 
+/// One frame, and when it was queued here: for a received frame, when it came off the socket.
+pub type Frame = (Instant, Vec<u8>);
+
 /// A bidirectional stream of opaque frames (a WebSocket, or a circuit through a relay).
 pub struct Link {
-    pub tx: mpsc::UnboundedSender<Vec<u8>>,
-    pub rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    pub tx: mpsc::UnboundedSender<Frame>,
+    pub rx: mpsc::UnboundedReceiver<Frame>,
 }
 
 impl Link {
@@ -55,14 +58,14 @@ impl Link {
 
     async fn recv(&mut self) -> Result<Vec<u8>> {
         match tokio::time::timeout(STEP_TIMEOUT, self.rx.recv()).await {
-            Ok(Some(f)) => Ok(f),
+            Ok(Some((_, f))) => Ok(f),
             Ok(None) => bail!("connection closed during handshake"),
             Err(_) => bail!("handshake timed out"),
         }
     }
 
     fn send(&self, f: Vec<u8>) -> Result<()> {
-        self.tx.send(f).map_err(|_| anyhow!("connection closed during handshake"))
+        self.tx.send((Instant::now(), f)).map_err(|_| anyhow!("connection closed during handshake"))
     }
 }
 

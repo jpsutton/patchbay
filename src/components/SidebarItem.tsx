@@ -16,6 +16,7 @@ import {
   MessageCodeIcon,
   MoreIcon,
   StarIcon,
+  StopIcon,
   XIcon,
 } from "./icons";
 
@@ -51,6 +52,7 @@ export function SidebarItem({
   teamRole,
   ring,
   meta,
+  limitLabel,
   host,
   attention,
   stalled,
@@ -81,6 +83,8 @@ export function SidebarItem({
   ring?: ReactNode;
   /** Right-aligned mono detail, e.g. a short time; hidden while the row's buttons show. */
   meta?: string;
+  /** Replaces `meta`. "Needs you" wins over it. */
+  limitLabel?: { label: string; reason: string } | null;
   /** Name of the computer hosting this item, when that isn't this one: shows a cloud icon by `meta`. */
   host?: string;
   /** A session waiting on the user (a permission request). */
@@ -154,7 +158,7 @@ export function SidebarItem({
         e.preventDefault();
         setMenuAt({ x: e.clientX, y: e.clientY });
       }}
-      title={menu ? "Double-click to rename, right-click for more" : "Double-click to rename"}
+      title={limitLabel?.reason ?? (menu ? "Double-click to rename, right-click for more" : "Double-click to rename")}
     >
       {menuAt && menu && (
         <ContextMenu x={menuAt.x} y={menuAt.y} title={title} actions={menu(rename)} onClose={() => setMenuAt(null)} />
@@ -180,6 +184,10 @@ export function SidebarItem({
       )}
       {attention ? (
         <span className="shrink-0 text-[11px] font-normal text-accent-ink group-hover:hidden">Needs you</span>
+      ) : limitLabel ? (
+        <span role="img" aria-label={limitLabel.reason} className="flex shrink-0 items-center gap-0.5 whitespace-nowrap text-[11px] font-normal text-warn group-hover:hidden">
+          <StopIcon size={12} />{limitLabel.label}
+        </span>
       ) : (
         meta && <span className="meta shrink-0 font-normal text-faint group-hover:hidden">{meta}</span>
       )}

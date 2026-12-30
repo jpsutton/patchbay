@@ -1,10 +1,12 @@
 //! The WebSocket transport and message framing over an established [`Secure`] link.
 
+use std::time::{Duration, Instant};
+
 use anyhow::{Result, anyhow};
 use futures::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 
-use crate::handshake::{Link, Secure};
+use crate::handshake::{Frame, Link, Secure};
 use crate::wire::Msg;
 
 pub const DEFAULT_PORT: u16 = 41890;
@@ -28,16 +30,22 @@ pub fn normalize_url(s: &str) -> String {
 pub fn send(sec: &mut Secure, link: &Link, m: &Msg) -> Result<()> {
     let bytes = serde_json::to_vec(m)?;
     for f in sec.seal(&bytes)? {
-        link.tx.send(f).map_err(|_| anyhow!("connection closed"))?;
+        link.tx.send((Instant::now(), f)).map_err(|_| anyhow!("connection closed"))?;
     }
     Ok(())
 }
 
 pub async fn recv(sec: &mut Secure, link: &mut Link) -> Result<Option<Msg>> {
+    Ok(recv_timed(sec, link).await?.map(|(m, _)| m))
+}
+
+/// [`recv`], with how long the message (its last frame) waited here before it was read.
+pub async fn recv_timed(sec: &mut Secure, link: &mut Link) -> Result<Option<(Msg, Duration)>> {
     loop {
-        let Some(frame) = link.rx.recv().await else { return Ok(None) };
+        let Some((queued, frame)) = link.rx.recv().await else { return Ok(None) };
+        let waited = queued.elapsed();
         if let Some(whole) = sec.open(&frame)? {
-            return Ok(Some(serde_json::from_slice(&whole)?));
+            return Ok(Some((serde_json::from_slice(&whole)?, waited)));
         }
     }
 }
@@ -58,7 +66,7 @@ where
 {
     use tokio_tungstenite::tungstenite::Message;
     let (mut sink, mut stream) = ws.split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Frame>();
     let (in_tx, in_rx) = mpsc::unbounded_channel();
     let peer_gone = tokio_util::sync::CancellationToken::new();
     let writer_stop = peer_gone.clone();
@@ -69,7 +77,7 @@ where
                 f = out_rx.recv() => f,
                 _ = writer_stop.cancelled() => None,
             };
-            let Some(f) = f else { break };
+            let Some((_, f)) = f else { break };
             match tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::binary(f))).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => break,
@@ -90,7 +98,7 @@ where
             };
             match m {
                 Some(Ok(Message::Binary(b))) => {
-                    if in_tx.send(b.to_vec()).is_err() {
+                    if in_tx.send((Instant::now(), b.to_vec())).is_err() {
                         return;
                     }
                 }
@@ -126,7 +134,6 @@ pub async fn dial(url: &str, timeout: std::time::Duration) -> Result<Link> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use tokio_tungstenite::tungstenite::protocol::Role;
 
     /// A peer that stops reading ends the link, so the socket doesn't linger with data queued.
@@ -136,7 +143,7 @@ mod tests {
         let link = ws_link(tokio_tungstenite::WebSocketStream::from_raw_socket(a, Role::Client, None).await);
         // `_peer` never reads: its buffer fills, and the writer stalls on the next frame.
         let gone = async {
-            while link.tx.send(vec![0u8; 4096]).is_ok() {
+            while link.tx.send((Instant::now(), vec![0u8; 4096])).is_ok() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };

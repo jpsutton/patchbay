@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { AGENT_LABELS, api, type AgentInfo, type CodeSession, type LibraryRole } from "../lib/ipc";
-import { memberName, remoteHost, useStore } from "../lib/store";
+import { hideNarrowSidebar, memberName, remoteHost, useStore } from "../lib/store";
 import { ArchivedToggle, SectionLabel, SidebarItem } from "../components/SidebarItem";
 import { archiveSessions, sessionActions, toggleSessionArchive } from "../lib/itemActions";
 import { folderActions } from "../lib/folderActions";
@@ -26,8 +26,9 @@ import {
   type Target,
   type TopItem,
 } from "../lib/sidebarLayout";
-import { startSessionDrag } from "../lib/paneDrag";
-import { rowStatus } from "../lib/sessionLive";
+import { startBlockedSessionDrag, startSessionDrag } from "../lib/paneDrag";
+import { limitedLabel, rowStatus } from "../lib/sessionLive";
+import { useLimitClock } from "../lib/useLimitClock";
 import {
   DEFAULT_VIEW,
   SORTS,
@@ -106,6 +107,7 @@ export function CodeSidebar() {
   const refresh = useStore((s) => s.refreshCodeSessions);
   const code = useStore((s) => s.code);
   const codeLive = useStore((s) => s.codeLive);
+  const limitNow = useLimitClock(codeLive);
   const askConfirm = useStore((s) => s.askConfirm);
   const query = useStore((s) => s.sidebarQuery);
   const prefs = useStore((s) => s.prefs);
@@ -536,16 +538,22 @@ export function CodeSidebar() {
         busy={row.busy}
         attention={row.attention}
         stalled={row.stalled}
+        limitLabel={s.archivedAt == null ? limitedLabel(codeLive[s.id], limitNow, row.attention) : null}
         meta={st?.goal?.status === "active" ? `goal · ${fmtShort(s.updatedAt)}` : fmtShort(s.updatedAt)}
         host={prefs.groupByProject ? hostLabel(s) : undefined}
         pinned={s.pinned}
         status={row.running ? "running" : "idle"}
-        onPointerDown={s.archivedAt == null ? (e) => startSessionDrag(e, s.id, s.title) : undefined}
+        onPointerDown={(e) =>
+          s.archivedAt == null
+            ? startSessionDrag(e, s.id, s.title)
+            : startBlockedSessionDrag(e, s.id, "Archived. Click to restore and open.")
+        }
         onSelect={async (e) => {
           // Alt+click opens the session beside the open one.
           if (e.altKey && s.archivedAt == null) {
             e.preventDefault();
             useStore.getState().openBeside(s.id);
+            hideNarrowSidebar();
             return;
           }
           if (s.archivedAt == null && (e.shiftKey || e.ctrlKey || e.metaKey)) {
@@ -563,6 +571,7 @@ export function CodeSidebar() {
             await refresh();
           }
           select(s.id);
+          hideNarrowSidebar();
           // Clicking the open session too: its composer takes the cursor.
           focusComposer();
         }}

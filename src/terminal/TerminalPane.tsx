@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
+import { copyFailed } from "../components/CopyButton";
 import { ContextMenu, type ItemAction } from "../components/ItemMenu";
 import { copyText, pasteText } from "../lib/clipboard";
 import { api, errorText } from "../lib/ipc";
@@ -19,7 +20,7 @@ function b64ToBytes(b64: string): Uint8Array {
 /** Copy the terminal's selection, if any. */
 function copySelection(term: Terminal) {
   const text = term.getSelection();
-  if (text) copyText(text).catch((e) => useStore.getState().setToast(`Could not copy: ${errorText(e)}`));
+  if (text) copyText(text).catch((e) => copyFailed(text, e));
 }
 
 /** Paste the clipboard into the terminal, bracketed when the program asked for that. */
@@ -37,6 +38,7 @@ function cssVar(name: string): string {
  * A terminal for session `id`, on the computer that runs it: the user's shell, or with
  * `authMethod` the agent's sign-in command for that method, which `onExit` hears end. With
  * `loginProvider` instead, `id` names no session: the terminal runs that provider's sign-in here.
+ * `onOutput` gets a sign-in terminal after each write is on its screen.
  */
 export function TerminalPane({
   id,
@@ -45,6 +47,7 @@ export function TerminalPane({
   authMethod,
   loginProvider,
   onExit,
+  onOutput,
 }: {
   id: string;
   cwd: string;
@@ -52,14 +55,17 @@ export function TerminalPane({
   authMethod?: string;
   loginProvider?: string;
   onExit?: (code: number | null) => void;
+  onOutput?: (term: Terminal) => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; actions: ItemAction[] } | null>(null);
   const onExitRef = useRef(onExit);
+  const onOutputRef = useRef(onOutput);
   useEffect(() => {
     onExitRef.current = onExit;
+    onOutputRef.current = onOutput;
   });
 
   useEffect(() => {
@@ -132,7 +138,9 @@ export function TerminalPane({
             if (closed || mine !== gen) return;
             if (e.type === "data") {
               const bytes = b64ToBytes(e.data);
-              term.write(typeAhead ? typeAhead.beforeServerInput(decoder.decode(bytes, { stream: true })) : bytes);
+              term.write(typeAhead ? typeAhead.beforeServerInput(decoder.decode(bytes, { stream: true })) : bytes, () => {
+                if (signIn && !closed && mine === gen) onOutputRef.current?.(term);
+              });
             }
             else {
               const how = e.code != null ? ` with code ${e.code}` : "";

@@ -596,6 +596,41 @@ mod tests {
         }
     }
 
+    /// A plan's usage limit, as a 429 or as the one code a stream names it by, is a limit with the reset
+    /// time its fields state. Another code in a stream is not taken for one.
+    #[tokio::test]
+    async fn a_plan_limit_gives_the_limit_kind_and_its_reset_time() {
+        let _flag = crate::errbody::testing::debug_flag(false);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let at = now + 7200;
+        let near = |t: Option<u64>| t.is_some_and(|t| (at - 1..=at + 2).contains(&t));
+        let limit = |code: &str, rest: &str| format!(r#"{{"code":"{code}","type":"usage_limit_reached","message":"KSECRET try again in 5 hours"{rest}}}"#);
+        let resets = format!(r#","resets_at":{at}"#);
+        const PLAN: &str = "subscription_sharing_usage_limit_exceeded";
+
+        let ask = |reply: String| async move {
+            let (origin, _) = serve(vec![reply]).await;
+            run(&client(&origin, &cfg()).await, &Request::simple("s", "u")).await.unwrap_err()
+        };
+        let http429 = |error: String| http("429 Too Many Requests", "application/json", &format!(r#"{{"error":{error}}}"#));
+        let e = ask(http429(limit("x", &resets))).await;
+        assert!(e.error_kind() == Some("rate_limit") && near(e.resets_at()), "{e:?}");
+        let e = ask(http429(limit("x", ""))).await;
+        assert_eq!((e.error_kind(), e.resets_at()), (Some("rate_limit"), None));
+        let e = ask(http429(limit("insufficient_quota", &resets))).await;
+        assert_eq!((e.error_kind(), e.resets_at()), (Some("billing"), None));
+
+        for (start, end) in [(r#"{"type":"error","error":"#, "}"), (r#"{"type":"response.failed","response":{"error":"#, "}}")] {
+            let e = ask(sse(&[&format!("{start}{}{end}", limit(PLAN, &resets))])).await;
+            assert!(e.error_kind() == Some("rate_limit") && near(e.resets_at()), "{e:?}");
+            assert!(!format!("{e} {e:?}").contains("KSECRET"), "{e:?}");
+            let e = ask(sse(&[&format!("{start}{}{end}", limit(PLAN, ""))])).await;
+            assert_eq!((e.error_kind(), e.resets_at()), (Some("rate_limit"), None), "{start}");
+            let e = ask(sse(&[&format!("{start}{}{end}", limit("violet_river", &resets))])).await;
+            assert_eq!((e.error_kind(), e.resets_at()), (None, None), "{start}");
+        }
+    }
+
     #[tokio::test]
     async fn a_redirect_is_an_error_and_is_not_followed() {
         let (target, hits) = serve(vec![sse(&[TEXT, MSG, DONE])]).await;

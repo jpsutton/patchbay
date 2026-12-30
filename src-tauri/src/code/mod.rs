@@ -17,14 +17,17 @@ pub mod grok_plan;
 pub mod permissions;
 pub mod plan_limits;
 pub mod questions;
+pub(crate) mod session_limit;
 pub mod stall;
 pub mod titles;
+pub mod usage_reading;
 pub mod wire;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use tokio::sync::{mpsc, oneshot};
@@ -42,6 +45,8 @@ struct Agent {
     /// U1: this process was spawned while filling a worker seat. Lives with the agent handle;
     /// retained until stop is confirmed, including after an unverified stop failure. Independent of teams.db.
     launched_as_worker: bool,
+    /// Launched with allow rules of its own, which hold until the process ends (`register`).
+    launch_allows: bool,
     process_group: Arc<AtomicU32>,
     group_stop_failed: Arc<AtomicBool>,
 }
@@ -69,6 +74,12 @@ impl LaunchGeneration {
     fn is_current(&self) -> bool {
         self.generations.lock().unwrap().get(&self.session_id).is_some_and(|s| s.generation == self.generation)
     }
+
+    /// Whether an event of this agent still counts. A stopped or replaced agent goes quiet, except for
+    /// the messages that ended with it: their senders have to hear that.
+    fn lets_through(&self, event: &acp::CodeEvent) -> bool {
+        matches!(event, acp::CodeEvent::QueueDropped { .. }) || self.is_current()
+    }
 }
 
 /// A session's last turn outcome as the event loop saw it (pb-20261110-04). Affirmative
@@ -90,6 +101,54 @@ pub enum Answerer {
     Mesh,
 }
 
+const MOVE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+enum MovePhase {
+    Packaging(Arc<()>),
+    Packaged(String),
+}
+
+struct MoveMark {
+    phase: MovePhase,
+    deadline: Instant,
+}
+
+impl MoveMark {
+    fn is_live(&self) -> bool {
+        matches!(self.phase, MovePhase::Packaging(_)) || self.deadline > Instant::now()
+    }
+}
+
+/// Keeps the source fenced until packaging returns, including early returns and cancellation.
+pub(crate) struct Packaging<'a> {
+    manager: &'a CodeManager,
+    id: &'a str,
+    owner: Arc<()>,
+}
+
+impl Packaging<'_> {
+    fn owns(&self, mark: &MoveMark) -> bool {
+        matches!(&mark.phase, MovePhase::Packaging(owner) if Arc::ptr_eq(owner, &self.owner))
+    }
+
+    pub(crate) fn succeeded(self, token: String) {
+        let mut moving = self.manager.moving.lock().unwrap();
+        if let Some(mark) = moving.get_mut(self.id).filter(|mark| self.owns(mark)) {
+            mark.phase = MovePhase::Packaged(token);
+            mark.deadline = Instant::now() + MOVE_TIMEOUT;
+        }
+    }
+}
+
+impl Drop for Packaging<'_> {
+    fn drop(&mut self) {
+        let mut moving = self.manager.moving.lock().unwrap();
+        if moving.get(self.id).is_some_and(|mark| self.owns(mark)) {
+            moving.remove(self.id);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct CodeManager {
     agents: Mutex<HashMap<String, Agent>>,
@@ -102,7 +161,9 @@ pub struct CodeManager {
     /// The last turn's outcome per session (`None` when no turn ended since the manager started).
     turn_ends: Mutex<HashMap<String, TurnEnd>>,
     /// Sessions being handed to another node: no restarts until the handover settles.
-    moving: Mutex<HashMap<String, std::time::Instant>>,
+    moving: Mutex<HashMap<String, MoveMark>>,
+    /// One lock per session whose model was ever switched (`switch_lock`).
+    switching: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The newest agent started for each session. An agent stopped while still starting keeps
     /// running until it reads its `Shutdown`; anything it sends after a newer one starts is dropped.
     generations: Arc<Mutex<HashMap<String, GenerationState>>>,
@@ -111,6 +172,7 @@ pub struct CodeManager {
     pub plan: plan_limits::PlanGuard,
     pub cursor_plan: cursor_plan::CursorPlanGuard,
     pub antigravity_plan: antigravity_plan::AntigravityPlanGuard,
+    pub usage_failures: usage_reading::Failures,
     /// Turns the agent has gone quiet in (`stall`).
     pub stall: stall::StallWatch,
     /// Tests: `start` attaches a stand-in agent and hands its commands out here instead of spawning one.
@@ -118,6 +180,9 @@ pub struct CodeManager {
     pub test_started: Mutex<Option<mpsc::UnboundedSender<(String, mpsc::UnboundedReceiver<AgentCmd>)>>>,
     #[cfg(test)]
     pub before_second_gate: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Tests: runs once, just before a session being created gets its `created_by`.
+    #[cfg(test)]
+    pub before_created_by: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl CodeManager {
@@ -133,21 +198,32 @@ impl CodeManager {
     /// Stand in for a running agent: commands for the session come out of the returned channel.
     #[cfg(test)]
     pub fn attach_test_agent(&self, code_session_id: &str) -> mpsc::UnboundedReceiver<AgentCmd> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let thread = std::thread::spawn(|| {});
-        self.agents.lock().unwrap().insert(
-            code_session_id.to_owned(),
-            Agent {
-                tx,
-                stop_requested: Arc::new(AtomicBool::new(false)),
-                thread,
-                stopping: false,
-                launched_as_worker: false,
-                process_group: Arc::new(AtomicU32::new(0)),
-                group_stop_failed: Arc::new(AtomicBool::new(false)),
-            },
-        );
+        let (agent, rx) = Self::test_agent();
+        self.agents.lock().unwrap().insert(code_session_id.to_owned(), agent);
         rx
+    }
+
+    /// Tests: run the session on this agent loop.
+    #[cfg(test)]
+    pub(crate) fn attach_test_loop(&self, id: &str, tx: mpsc::UnboundedSender<AgentCmd>, thread: std::thread::JoinHandle<()>) {
+        let agent = Agent { tx, thread, ..Self::test_agent().0 };
+        self.agents.lock().unwrap().insert(id.to_owned(), agent);
+    }
+
+    #[cfg(test)]
+    fn test_agent() -> (Agent, mpsc::UnboundedReceiver<AgentCmd>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let agent = Agent {
+            tx,
+            stop_requested: Arc::new(AtomicBool::new(false)),
+            thread: std::thread::spawn(|| {}),
+            stopping: false,
+            launched_as_worker: false,
+            launch_allows: false,
+            process_group: Arc::new(AtomicU32::new(0)),
+            group_stop_failed: Arc::new(AtomicBool::new(false)),
+        };
+        (agent, rx)
     }
 
     /// Tests: the agent's process group could not be confirmed stopped.
@@ -170,6 +246,60 @@ impl CodeManager {
             .unwrap()
             .get(code_session_id)
             .is_some_and(|a| a.launched_as_worker && !a.tx.is_closed())
+    }
+
+    /// Make the agent launched for `session` (the row its launch was prepared from) and put it in the
+    /// map. OpenCode under Approve all gets allow rules in its launch config (`agents::prepare`): not
+    /// started when the saved mode has changed since. A mode change saves first and looks in the map
+    /// after, and the mode is read here under the map's lock, so one of the two always sees the other.
+    /// Made under that lock too: an agent that reads its mode as it starts (Codex) reads one that no
+    /// change has yet looked past. The same goes for a model switched since that row was read
+    /// (`while_stopped`): the agent would come up on the old one.
+    fn register(&self, db: &Db, session: &crate::db::CodeSession, make: impl FnOnce() -> Agent) -> Result<()> {
+        let launch_allows = session.agent == agents::AgentKind::Opencode.id() && session.permission_mode == "always-approve";
+        let mut agents = self.agents.lock().unwrap();
+        if launch_allows && db.get_code_session(&session.id)?.is_none_or(|s| s.permission_mode != "always-approve") {
+            anyhow::bail!("the session's approval mode was lowered while its agent was starting; start it again");
+        }
+        let model = db.get_code_session(&session.id)?.and_then(|s| s.model_ref);
+        if model != session.model_ref && agents::AgentKind::parse(&session.agent).is_some_and(|k| k.uses_patchbay_models()) {
+            anyhow::bail!("this session's model was changed while its agent was starting; start it again");
+        }
+        agents.insert(session.id.clone(), Agent { launch_allows, ..make() });
+        Ok(())
+    }
+
+    /// The session's agent runs some calls without asking because of how it was launched.
+    pub fn launched_with_allows(&self, code_session_id: &str) -> bool {
+        self.agents.lock().unwrap().get(code_session_id).is_some_and(|a| a.launch_allows)
+    }
+
+    /// `Some(true)`: ended, or a working agent. `Some(false)`: ended, but its processes may be alive.
+    /// `None`: still ending.
+    fn settled(&self, code_session_id: &str) -> Option<bool> {
+        match self.agents.lock().unwrap().get(code_session_id) {
+            None => Some(true),
+            Some(a) if !a.stopping && !a.tx.is_closed() => Some(true),
+            Some(a) if a.thread.is_finished() => Some(!a.group_stop_failed.load(Ordering::SeqCst)),
+            Some(_) => None,
+        }
+    }
+
+    /// Whether the session has a working agent, or one that isn't known to have ended.
+    pub fn may_be_running(&self, code_session_id: &str) -> bool {
+        self.is_running(code_session_id) || self.settled(code_session_id) != Some(true)
+    }
+
+    /// Blocking: wait for an agent that is already ending. `false`: not known to have ended.
+    pub fn wait_ended(&self, code_session_id: &str, timeout: std::time::Duration) -> bool {
+        let t0 = std::time::Instant::now();
+        loop {
+            match self.settled(code_session_id) {
+                Some(ended) => return ended,
+                None if t0.elapsed() >= timeout => return false,
+                None => std::thread::sleep(std::time::Duration::from_millis(25)),
+            }
+        }
     }
 
     pub fn busy_sessions(&self) -> Vec<String> {
@@ -200,13 +330,45 @@ impl CodeManager {
                 || self.pending.lock().unwrap().values().any(|p| p.session_id == code_session_id))
     }
 
-    pub fn set_moving(&self, code_session_id: &str, moving: bool) {
-        let mut m = self.moving.lock().unwrap();
-        if moving {
-            m.insert(code_session_id.to_owned(), std::time::Instant::now());
-        } else {
-            m.remove(code_session_id);
+    /// `None` while this session is already being packed for a move.
+    pub(crate) fn begin_packaging<'a>(&'a self, id: &'a str) -> Option<Packaging<'a>> {
+        let mut moving = self.moving.lock().unwrap();
+        // Only packing itself refuses: a computer whose connection broke afterwards may ask again.
+        if moving.get(id).is_some_and(|mark| matches!(mark.phase, MovePhase::Packaging(_))) {
+            return None;
         }
+        let owner = Arc::new(());
+        moving.insert(id.to_owned(), MoveMark {
+            phase: MovePhase::Packaging(owner.clone()),
+            deadline: Instant::now() + MOVE_TIMEOUT,
+        });
+        Some(Packaging { manager: self, id, owner })
+    }
+
+    /// Only the token issued for this move can renew it or report a failed move.
+    pub(crate) fn package_activity(&self, token: &str, keep: bool) {
+        self.moving.lock().unwrap().retain(|_, mark| {
+            if !matches!(&mark.phase, MovePhase::Packaged(issued) if issued == token) {
+                return true;
+            }
+            if !keep || !mark.is_live() {
+                return false;
+            }
+            mark.deadline = Instant::now() + MOVE_TIMEOUT;
+            true
+        });
+    }
+
+    /// Returns whether the host change settled a live move.
+    pub(crate) fn clear_move(&self, id: &str) -> bool {
+        self.moving.lock().unwrap().remove(id).is_some_and(|mark| mark.is_live())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn age_move(&self, id: &str, age: Duration) {
+        let mut moving = self.moving.lock().unwrap();
+        let mark = moving.get_mut(id).unwrap();
+        mark.deadline = mark.deadline.checked_sub(age).unwrap_or_else(Instant::now);
     }
 
     /// A handover that never completed stops blocking after a while.
@@ -215,7 +377,7 @@ impl CodeManager {
             .lock()
             .unwrap()
             .get(code_session_id)
-            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(15 * 60))
+            .is_some_and(MoveMark::is_live)
     }
 
     pub fn is_running(&self, code_session_id: &str) -> bool {
@@ -224,6 +386,19 @@ impl CodeManager {
             .unwrap()
             .get(code_session_id)
             .is_some_and(|a| !a.stopping && !a.tx.is_closed())
+    }
+
+    /// Held across a model switch, from the look at the session's model until the new one is saved.
+    pub async fn switch_lock(&self, code_session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self.switching.lock().unwrap().entry(code_session_id.to_owned()).or_default().clone();
+        lock.lock_owned().await
+    }
+
+    /// Run `save` if no agent runs for the session, and let none register meanwhile: `register` then sees what it saved.
+    pub fn while_stopped<T>(&self, code_session_id: &str, save: impl FnOnce() -> T) -> Option<T> {
+        let agents = self.agents.lock().unwrap();
+        let running = agents.get(code_session_id).is_some_and(|a| !a.stopping && !a.tx.is_closed());
+        (!running).then(save)
     }
 
     /// Mark a new agent as this session's newest. The returned check stays true until another starts.
@@ -329,8 +504,9 @@ impl CodeManager {
                 if let Some(hook) = self.before_second_gate.lock().unwrap().take() { hook(); }
                 crate::teams::gate_session_start(&db, data_dir, self, &session)?;
                 self.with_current_generation(&current, || {
-                    tx.send((code_session_id.to_owned(), self.attach_test_agent(code_session_id)))
-                        .map_err(|_| anyhow!("stand-in agent failed to start"))
+                    let (agent, rx) = Self::test_agent();
+                    self.register(&db, &session, || agent)?;
+                    tx.send((code_session_id.to_owned(), rx)).map_err(|_| anyhow!("stand-in agent failed to start"))
                 })??;
                 return Ok(());
             }
@@ -353,7 +529,7 @@ impl CodeManager {
             let csid = code_session_id.to_owned();
             let current = current.clone();
             Arc::new(move |env: acp::Envelope| {
-                if !current.is_current() {
+                if !current.lets_through(&env.event) {
                     return;
                 }
                 if let acp::CodeEvent::SessionReady { loaded, .. } = &env.event {
@@ -427,8 +603,10 @@ impl CodeManager {
                 let data_dir = data_dir.to_path_buf();
                 let csid = csid.clone();
                 // U1: immutable for this ACP connection — captured at spawn, not re-read from DB.
+                let agent = session.agent.clone();
                 Arc::new(move |tool_call, options| {
-                    decide_session_auto_approve(
+                    decide_session_auto_approve_as(
+                        &agent,
                         &data_dir,
                         &db,
                         &csid,
@@ -473,21 +651,20 @@ impl CodeManager {
             stop_requested: stop_requested.clone(),
         };
         self.with_spawn_generation(&current, || {
-            let (tx, thread) = acp::spawn(spec);
-            self.agents.lock().unwrap().insert(
-                code_session_id.to_owned(),
+            self.register(&db, &session, || {
+                let (tx, thread) = acp::spawn(spec);
                 Agent {
                     tx,
                     stop_requested,
                     thread,
                     stopping: false,
                     launched_as_worker: process_launched_as_worker,
+                    launch_allows: false,
                     process_group,
                     group_stop_failed,
-                },
-            );
-        })?;
-        Ok(())
+                }
+            })
+        })?
     }
 
     /// Claim a fresh worker launch, then run the first spawn gate. Shared by
@@ -681,9 +858,10 @@ impl CodeManager {
         rx.await.map_err(|_| anyhow!("agent stopped"))?
     }
 
-    pub async fn set_mode(&self, code_session_id: &str, mode_id: String) -> Result<()> {
+    /// `true`: see `AgentCmd::SetMode`.
+    pub async fn set_mode(&self, code_session_id: &str, mode_id: String) -> Result<bool> {
         let (reply, rx) = oneshot::channel();
-        self.send(code_session_id, AgentCmd::SetMode { mode_id, reply })?;
+        self.send(code_session_id, AgentCmd::SetMode { mode_id, left: None, reply })?;
         rx.await.map_err(|_| anyhow!("agent stopped"))?
     }
 
@@ -896,8 +1074,10 @@ impl CodeManager {
 
 /// Shared auto-approve closure body (G1/U1). Worker-git floor returns ask (None) before team-tool
 /// allow, saved permission rules, and mode policy — no rule or Always mode can approve it.
-/// `process_launched_as_worker` is the spawn-time capture for this ACP connection (U1).
-pub fn decide_session_auto_approve(
+/// `agent` and `process_launched_as_worker` are the spawn-time captures for this ACP connection (U1).
+#[allow(clippy::too_many_arguments)]
+pub fn decide_session_auto_approve_as(
+    agent: &str,
     data_dir: &Path,
     db: &Db,
     code_session_id: &str,
@@ -906,28 +1086,30 @@ pub fn decide_session_auto_approve(
     options: &serde_json::Value,
     process_launched_as_worker: bool,
 ) -> Option<(String, String)> {
-    let agent = db
-        .get_code_session(code_session_id)
-        .ok()
-        .flatten()
-        .map(|s| s.agent)
-        .unwrap_or_default();
+    let row = db.get_code_session(code_session_id).ok().flatten();
+    let same_agent = row.as_ref().is_some_and(|s| s.agent == agent);
+    // The floor's team-tool exemption needs the saved agent to be the one that was started, as the
+    // approval below does. No agent matches a team tool under an empty name.
     if crate::teams::worker_git_floor_must_ask(
         data_dir,
         code_session_id,
         tool_call,
         process_launched_as_worker,
-        &agent,
+        if same_agent { agent } else { "" },
     ) {
+        return None;
+    }
+    // A worker whose saved agent is no longer the one that was started asks.
+    if process_launched_as_worker && row.as_ref().is_some_and(|s| s.agent != agent) {
         return None;
     }
     // An unattended scheduled run gets no standing team approval: the default-mode rules decide, and the
     // first thing they do not settle ends the run.
     let unattended = crate::scheduler::is_unattended(db, code_session_id);
     if !unattended
-        && !agent.is_empty()
+        && same_agent
         && let Some(hit) =
-            crate::teams::allow_team_tool(data_dir, code_session_id, &agent, tool_call, options, session_cwd)
+            crate::teams::allow_team_tool(data_dir, code_session_id, agent, tool_call, options, session_cwd)
     {
         return Some(hit);
     }
@@ -943,6 +1125,7 @@ pub fn decide_session_auto_approve(
     let mode = if unattended {
         "default".into()
     } else {
+        // Read again here: the mode may have been lowered since the row was read above.
         db.get_code_session(code_session_id)
             .ok()
             .flatten()
@@ -950,6 +1133,23 @@ pub fn decide_session_auto_approve(
             .unwrap_or_else(|| "default".into())
     };
     permissions::decide(&mode, &rules, session_cwd, tool_call, options)
+}
+
+/// [`decide_session_auto_approve_as`] for a session started with the agent its row names.
+#[cfg(test)]
+pub fn decide_session_auto_approve(
+    data_dir: &Path,
+    db: &Db,
+    code_session_id: &str,
+    session_cwd: &str,
+    tool_call: &serde_json::Value,
+    options: &serde_json::Value,
+    process_launched_as_worker: bool,
+) -> Option<(String, String)> {
+    let agent = db.get_code_session(code_session_id).ok().flatten().map(|s| s.agent).unwrap_or_default();
+    decide_session_auto_approve_as(
+        &agent, data_dir, db, code_session_id, session_cwd, tool_call, options, process_launched_as_worker,
+    )
 }
 
 #[cfg(test)]
@@ -970,6 +1170,19 @@ mod tests {
         assert!(m.require_current_generation(&other_session).is_ok());
     }
 
+    /// A stopped agent goes quiet, but the messages that ended with its queue are still reported.
+    #[test]
+    fn a_stopped_agent_still_reports_its_dropped_queue() {
+        let m = CodeManager::default();
+        let agent = m.new_generation("s1");
+        let dropped = acp::CodeEvent::QueueDropped { entries: Vec::new(), reason: "the agent was stopped".into() };
+        let notice = acp::CodeEvent::Notice { message: "late".into() };
+        assert!(agent.lets_through(&dropped) && agent.lets_through(&notice));
+        m.stop("s1");
+        assert!(agent.lets_through(&dropped));
+        assert!(!agent.lets_through(&notice));
+    }
+
     #[test]
     fn timed_out_stop_keeps_agent_registered_until_it_exits() {
         let manager = CodeManager::default();
@@ -982,6 +1195,7 @@ mod tests {
             thread,
             stopping: false,
             launched_as_worker: false,
+            launch_allows: false,
             process_group: Arc::new(AtomicU32::new(0)),
             group_stop_failed: Arc::new(AtomicBool::new(false)),
         });
@@ -1009,6 +1223,7 @@ mod tests {
             thread,
             stopping: false,
             launched_as_worker: true,
+            launch_allows: false,
             process_group: Arc::new(AtomicU32::new(456)),
             group_stop_failed: Arc::new(AtomicBool::new(true)),
         });
@@ -1034,7 +1249,7 @@ mod tests {
             let (tx, _rx) = mpsc::unbounded_channel();
             let thread = std::thread::spawn(|| {});
             manager.agents.lock().unwrap().insert(id.into(), Agent {
-                tx, stop_requested: Arc::new(AtomicBool::new(false)), thread, stopping: false, launched_as_worker: true,
+                tx, stop_requested: Arc::new(AtomicBool::new(false)), thread, stopping: false, launched_as_worker: true, launch_allows: false,
                 process_group: Arc::new(AtomicU32::new(pgid)),
                 group_stop_failed: Arc::new(AtomicBool::new(false)),
             });
@@ -1059,6 +1274,7 @@ mod tests {
             thread: std::thread::spawn(|| {}),
             stopping: false,
             launched_as_worker: false,
+            launch_allows: false,
             process_group: Arc::new(AtomicU32::new(0)),
             group_stop_failed: Arc::new(AtomicBool::new(false)),
         });

@@ -4,14 +4,17 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 /// How long a statement waits on another connection's write lock before failing with SQLITE_BUSY.
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-pub struct Db(Mutex<Connection>);
+/// The connection, and how often each session's approval mode was written since this start (`ModeChange`).
+pub struct Db(Mutex<Connection>, Mutex<std::collections::HashMap<String, u64>>);
 
+/// Applied in order by [`migrate`], each inside a transaction: no `BEGIN`/`COMMIT`, `VACUUM` or
+/// `PRAGMA foreign_keys`/`journal_mode` in here (SQLite refuses or ignores them there).
 const MIGRATIONS: &[&str] = &[r#"
 CREATE TABLE providers (
     id TEXT PRIMARY KEY,
@@ -418,7 +421,51 @@ CREATE TABLE IF NOT EXISTS session_prompted (
     // provider uses: its config directory (`ANTHROPIC_CONFIG_DIR`, NULL for the default) and profile name (NULL
     // for the directory's active profile). Local, not mesh-synced: a path on one node means nothing on another.
     "ALTER TABLE providers ADD COLUMN anthropic_config_dir TEXT; ALTER TABLE providers ADD COLUMN anthropic_profile TEXT;",
+    // Agent messages waiting for their session's usage limit to reset (held.rs). Local to the session's
+    // host and never synced: exactly one computer may deliver one. Times are Unix ms.
+    r#"
+CREATE TABLE held_messages (
+    id TEXT PRIMARY KEY,               -- message id, reused as the prompt id
+    target_session_id TEXT NOT NULL,   -- no foreign key: a deleted target must still be reported
+    source_node TEXT NOT NULL,
+    source_session_id TEXT NOT NULL,
+    body TEXT NOT NULL,                -- cleared once the row ended
+    notice_title TEXT,                 -- set for Patchbay's own notice: the title of the session it is about
+    held_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,   -- failed releases
+    reholds INTEGER NOT NULL DEFAULT 0,    -- turns that hit a limit again
+    state TEXT NOT NULL CHECK (state IN ('held', 'delivering', 'delivered', 'dropped', 'cancelled')),
+    reason TEXT,
+    ended_at INTEGER
+);
+CREATE INDEX held_messages_target ON held_messages(target_session_id, state, held_at);
+"#,
 ];
+
+/// The database version just before the migration containing `sql`.
+#[cfg(test)]
+pub(crate) fn migration_index(sql: &str) -> usize {
+    MIGRATIONS.iter().position(|m| m.contains(sql)).expect("such a migration")
+}
+
+/// Bring the database to the end of `migrations`. Each one commits together with its `user_version`, so
+/// one that fails or is interrupted leaves nothing behind and the next start runs it from its beginning.
+fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
+    let version = |c: &Connection| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map(|v| v as usize);
+    // Without the write lock first: opening a current database must not wait for a writer.
+    while version(conn)? < migrations.len() {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Again under the lock: another process may have run this one while we waited.
+        let at = version(&tx)?;
+        if let Some(sql) = migrations.get(at) {
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", (at + 1) as i64)?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -459,6 +506,18 @@ impl ProviderKind {
 
 /// `Db::chatgpt_provenance`: (local start by the window, `created_by`, `owner_member`).
 pub type Provenance = (bool, Option<String>, Option<String>);
+
+/// `code_sessions` rows whose agent runs on the model `?1` (`AgentKind::uses_patchbay_models`).
+const RUNS_ON_MODEL: &str = "model_ref = ?1 AND agent IN ('patchbay', 'grok')";
+
+/// A Code session that runs on a model (`Db::sessions_on_model`).
+#[derive(Debug, Clone)]
+pub struct ModelSession {
+    pub id: String,
+    pub title: String,
+    pub host_node: Option<String>,
+    pub archived: bool,
+}
 
 /// `Db::chatgpt_models`: (the ChatGPT model this window chose, the stored `model_ref`).
 pub type ChosenAndStored = (Option<String>, Option<String>);
@@ -1048,6 +1107,24 @@ pub const CODE_ACTIVITIES: &[&str] = &["chat", "edit", "commit", "branch", "pr"]
 /// Values `code_sessions.permission_mode` may hold.
 pub const PERMISSION_MODES: &[&str] = &["default", "auto", "always-approve"];
 
+/// How loose a mode is; an unknown one counts as the strictest.
+fn mode_rank(mode: &str) -> usize {
+    PERMISSION_MODES.iter().position(|m| *m == mode).unwrap_or(0)
+}
+
+/// What saving an approval mode did (`Db::set_code_session_permission_mode`).
+#[derive(Debug)]
+pub struct ModeChange {
+    pub previous: String,
+    /// The session's count of mode writes with this one.
+    write: u64,
+    /// The created sessions, at any depth, whose saved mode this lowered.
+    pub lowered: Vec<String>,
+    /// The created sessions whose agent has to be brought in line with its saved mode: after a
+    /// lowering all of them, since a strict row doesn't prove that a running agent follows it.
+    pub check: Vec<String>,
+}
+
 impl Db {
     /// Tests only: close the database FILE while the `Db` itself stays alive. The app state and the
     /// mesh hold each other (the mesh's RPC handler owns the app state), so a test node's `Db` is
@@ -1062,26 +1139,22 @@ impl Db {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         // Set first: the statements below may wait on another connection (a second process, a test's
         // second `Db`), and must wait a known time, not whatever the driver defaults to.
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let had_ui_prefs = conn
             .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ui_prefs'", [], |_| Ok(()))
             .optional()?
             .is_some();
-        for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
-            conn.execute_batch(sql)?;
-            conn.pragma_update(None, "user_version", (i + 1) as i64)?;
-        }
+        migrate(&mut conn, MIGRATIONS)?;
         crate::mesh::sync::install(&conn)?;
         if !had_ui_prefs {
             crate::prefs::seed_synced(&conn)?;
         }
-        Ok(Self(Mutex::new(conn)))
+        Ok(Self(Mutex::new(conn), Mutex::default()))
     }
 
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -1262,6 +1335,52 @@ impl Db {
 
     pub fn delete_model(&self, id: &str) -> Result<()> {
         self.conn().execute("DELETE FROM models WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// The Code sessions that run on `model_id`, archived ones included. Other agents bring their own model: their
+    /// `model_ref` is only the default of the day they were made, so they don't use it.
+    pub fn sessions_on_model(&self, model_id: &str) -> Result<Vec<ModelSession>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, title, host_node, archived_at IS NOT NULL FROM code_sessions WHERE {RUNS_ON_MODEL} ORDER BY created_at, id"
+        ))?;
+        let rows = stmt.query_map([model_id], |r| {
+            Ok(ModelSession { id: r.get(0)?, title: r.get(1)?, host_node: r.get(2)?, archived: r.get(3)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Delete `old_id` and move the sessions other computers host from it to `replacement_id`, in one transaction.
+    /// A session hosted here must have been switched before (`code_set_model_local`: the ChatGPT fence), and nothing
+    /// is moved to a ChatGPT sign-in model from here (`to_chatgpt`): a session left on `old_id` then refuses it all.
+    pub fn repoint_and_delete_model(&self, old_id: &str, replacement_id: &str, to_chatgpt: bool) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let replacement: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM models WHERE id = ?1 AND id <> ?2)",
+            params![replacement_id, old_id],
+            |r| r.get(0),
+        )?;
+        if !replacement {
+            anyhow::bail!("the replacement model was not found");
+        }
+        let left: i64 = tx.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM code_sessions WHERE {RUNS_ON_MODEL}
+                 AND (?2 OR host_node IS NULL OR host_node IS (SELECT node_id FROM sync_meta))"
+            ),
+            params![old_id, to_chatgpt],
+            |r| r.get(0),
+        )?;
+        if left > 0 {
+            anyhow::bail!("{left} more session{} started using it; try again", if left == 1 { "" } else { "s" });
+        }
+        tx.execute(&format!("UPDATE code_sessions SET model_ref = ?2 WHERE {RUNS_ON_MODEL}"), params![old_id, replacement_id])?;
+        if tx.execute("DELETE FROM models WHERE id = ?1", [old_id])? == 0 {
+            anyhow::bail!("the model was not found");
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -2027,32 +2146,115 @@ impl Db {
         Ok(())
     }
 
-    pub fn set_code_session_permission_mode(&self, id: &str, mode: &str) -> Result<()> {
+    /// Save a session's approval mode, and lower the sessions it created, at any depth, that are
+    /// looser. All of it is saved, or none.
+    pub fn set_code_session_permission_mode(&self, id: &str, mode: &str) -> Result<ModeChange> {
         if !PERMISSION_MODES.contains(&mode) {
             anyhow::bail!("unknown permission mode {mode:?}");
         }
-        // Like activity: a setting change shouldn't move the session to the top of the list.
-        self.conn().execute(
-            "UPDATE code_sessions SET permission_mode = ?2 WHERE id = ?1",
-            params![id, mode],
-        )?;
-        // Sessions an agent created never hold a looser mode than their creator, so lowering the
-        // creator's mode lowers theirs too (raising it leaves them as they are).
-        let rank = |m: &str| PERMISSION_MODES.iter().position(|x| *x == m);
-        let looser: Vec<String> = {
-            let conn = self.conn();
-            let mut stmt = conn.prepare("SELECT id, permission_mode FROM code_sessions WHERE created_by = ?1")?;
-            let rows = stmt.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .filter(|(_, m)| rank(m) > rank(mode))
-                .map(|(kid, _)| kid)
-                .collect()
-        };
-        for kid in looser {
-            self.set_code_session_permission_mode(&kid, mode)?;
+        self.write_mode(&self.conn(), id, mode)
+    }
+
+    /// Undo `change` after the agent refused it: `None`, and nothing written, when the session's mode
+    /// was written again since, even with the same value. Never looser than its creator is now.
+    pub fn restore_code_session_permission_mode(&self, id: &str, change: &ModeChange) -> Result<Option<ModeChange>> {
+        let conn = self.conn();
+        if self.mode_writes(id) != change.write {
+            return Ok(None);
         }
-        Ok(())
+        let creator: Option<String> = conn
+            .query_row(
+                "SELECT c.permission_mode FROM code_sessions s JOIN code_sessions c ON c.id = s.created_by WHERE s.id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let rank = creator.map_or(usize::MAX, |c| mode_rank(&c)).min(mode_rank(&change.previous));
+        self.write_mode(&conn, id, PERMISSION_MODES[rank]).map(Some)
+    }
+
+    fn mode_writes(&self, id: &str) -> u64 {
+        self.1.lock().unwrap_or_else(|e| e.into_inner()).get(id).copied().unwrap_or(0)
+    }
+
+    /// Count a write of `id`'s approval mode. Only with the connection locked, so a count and the
+    /// value it belongs to never come apart.
+    fn count_mode_write(&self, id: &str) -> u64 {
+        let mut writes = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        let n = writes.entry(id.to_owned()).or_default();
+        *n += 1;
+        *n
+    }
+
+    fn write_mode(&self, conn: &Connection, id: &str, mode: &str) -> Result<ModeChange> {
+        const SET: &str = "UPDATE code_sessions SET permission_mode = ?2 WHERE id = ?1";
+        let tx = conn.unchecked_transaction()?;
+        let previous: Option<String> =
+            tx.query_row("SELECT permission_mode FROM code_sessions WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+        let previous = previous.unwrap_or_else(|| mode.to_owned());
+        // Like activity: a setting change shouldn't move the session to the top of the list.
+        tx.execute(SET, params![id, mode])?;
+        // Sessions an agent created never hold a looser mode than their creator, so lowering the
+        // creator's mode lowers theirs too (raising it leaves them as they are). A stricter one is
+        // walked through: what it created may be looser again.
+        let (mut created, mut lowered) = (Vec::new(), Vec::new());
+        let mut seen = std::collections::HashSet::from([id.to_owned()]);
+        let mut creators = vec![id.to_owned()];
+        while let Some(creator) = creators.pop() {
+            let mut stmt = tx.prepare("SELECT id, permission_mode FROM code_sessions WHERE created_by = ?1")?;
+            let rows = stmt
+                .query_map([&creator], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (kid, own) in rows {
+                if !seen.insert(kid.clone()) {
+                    continue;
+                }
+                if mode_rank(&own) > mode_rank(mode) {
+                    tx.execute(SET, params![kid, mode])?;
+                    lowered.push(kid.clone());
+                }
+                creators.push(kid.clone());
+                created.push(kid);
+            }
+        }
+        tx.commit()?;
+        for kid in &lowered {
+            self.count_mode_write(kid);
+        }
+        let write = self.count_mode_write(id);
+        // A raised mode, or the loosest one, restrains nobody who wasn't lowered just now.
+        let restrains = mode_rank(mode) <= mode_rank(&previous) && mode_rank(mode) + 1 < PERMISSION_MODES.len();
+        let check = if restrains { created } else { lowered.clone() };
+        Ok(ModeChange { previous, write, lowered, check })
+    }
+
+    /// Lower `id` to its creator's current mode when it is looser, and return the mode it now has. For
+    /// a session being created, once `created_by` is set: a creator lowered before that did not reach
+    /// it. Read and written under one lock, so it can't undo a lowering that comes in between.
+    pub fn cap_code_session_mode_to_creator(&self, id: &str) -> Result<String> {
+        self.cap_mode(id, None)
+    }
+
+    /// The same for a session that replaces `old`, whose mode was copied earlier: no looser than
+    /// `old` is now, either.
+    pub fn cap_replacement_mode(&self, id: &str, old: &str) -> Result<String> {
+        self.cap_mode(id, Some(old))
+    }
+
+    fn cap_mode(&self, id: &str, old: Option<&str>) -> Result<String> {
+        let conn = self.conn();
+        let (own, creator, old): (String, Option<String>, Option<String>) = conn.query_row(
+            "SELECT s.permission_mode, c.permission_mode, o.permission_mode FROM code_sessions s
+             LEFT JOIN code_sessions c ON c.id = s.created_by
+             LEFT JOIN code_sessions o ON o.id = ?2 WHERE s.id = ?1",
+            params![id, old],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let cap = [creator, old].into_iter().flatten().map(|m| mode_rank(&m)).min();
+        let Some(cap) = cap.filter(|c| *c < mode_rank(&own)) else { return Ok(own) };
+        conn.execute("UPDATE code_sessions SET permission_mode = ?2 WHERE id = ?1", params![id, PERMISSION_MODES[cap]])?;
+        self.count_mode_write(id);
+        Ok(PERMISSION_MODES[cap].to_owned())
     }
 
     pub fn update_code_session(
@@ -2135,6 +2337,11 @@ impl Db {
             params![id, title, manual],
         )?;
         Ok(n > 0)
+    }
+
+    /// Whether any Code session, archived ones included, has exactly this title.
+    pub fn code_session_title_exists(&self, title: &str) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT EXISTS(SELECT 1 FROM code_sessions WHERE title = ?1)", [title], |r| r.get(0))?)
     }
 
     /// Unpin the title so automatic titles apply again.
@@ -2790,6 +2997,67 @@ fn map_code_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<CodeSession> {
 mod tests {
     use super::*;
 
+    /// pb-20261223-05: the last step of deleting a model in use moves only what other computers host, and does all or
+    /// nothing.
+    #[test]
+    fn delete_model_repoints_other_hosts_sessions_or_changes_nothing() {
+        let dir = crate::test_support::TestDir::new("pb", "db-delete-model");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("db.sqlite")).unwrap();
+        db.with_conn(|c| {
+            c.execute_batch(
+                "INSERT INTO providers (id, name, kind, base_url, created_at) VALUES ('p', 'p', 'anthropic', 'https://example.invalid', 0);
+                 INSERT INTO models (id, provider_id, model_id, display_name) VALUES ('a', 'p', 'a', 'a'), ('b', 'p', 'b', 'b');",
+            )
+        })
+        .unwrap();
+        let mk = |model: &str, agent: &str, host: Option<&str>| {
+            let id = db.create_code_session("/tmp", Some(model), agent, "default").unwrap().id;
+            if let Some(h) = host {
+                db.with_conn(|c| c.execute("UPDATE code_sessions SET host_node = ?2 WHERE id = ?1", [id.as_str(), h])).unwrap();
+            }
+            id
+        };
+        let on = |id: &str| db.get_code_session(id).unwrap().unwrap().model_ref.unwrap();
+        let (far, far_archived) = (mk("a", "patchbay", Some("far")), mk("a", "grok", Some("far")));
+        db.set_code_session_archived(&far_archived, true).unwrap();
+        let (other, claude) = (mk("b", "patchbay", None), mk("a", "claude-code", None));
+        let listed = db.sessions_on_model("a").unwrap();
+        assert_eq!(listed.len(), 2, "an agent with its own models does not use it");
+        assert_eq!(listed.iter().filter(|s| s.archived).count(), 1);
+        // The query's agents are the ones that run on Patchbay's models.
+        for k in crate::code::agents::AgentKind::ALL {
+            assert_eq!(RUNS_ON_MODEL.contains(&format!("'{}'", k.id())), k.uses_patchbay_models(), "{}", k.id());
+        }
+
+        let unchanged = |why: &str| {
+            assert!(db.get_model("a").unwrap().is_some(), "{why}");
+            assert_eq!((on(&far).as_str(), on(&far_archived).as_str()), ("a", "a"), "{why}");
+        };
+        for bad in ["a", "nope"] {
+            assert!(db.repoint_and_delete_model("a", bad, false).is_err());
+            unchanged(bad);
+        }
+        assert!(db.repoint_and_delete_model("a", "b", true).is_err());
+        unchanged("nothing is moved to a ChatGPT model here");
+        let here = mk("a", "patchbay", None);
+        assert!(db.repoint_and_delete_model("a", "b", false).is_err());
+        unchanged("a session hosted here was not switched");
+        assert_eq!(on(&here), "a");
+        db.update_code_session(&here, None, None, Some("b")).unwrap();
+        db.with_conn(|c| c.execute_batch("CREATE TEMP TRIGGER no_delete BEFORE DELETE ON models BEGIN SELECT RAISE(ABORT, 'no'); END")).unwrap();
+        assert!(db.repoint_and_delete_model("a", "b", false).is_err());
+        unchanged("the delete failed after the move");
+        db.with_conn(|c| c.execute_batch("DROP TRIGGER no_delete")).unwrap();
+
+        db.repoint_and_delete_model("a", "b", false).unwrap();
+        assert!(db.get_model("a").unwrap().is_none());
+        for id in [&far, &far_archived, &other, &here] {
+            assert_eq!(on(id), "b");
+        }
+        assert_eq!(on(&claude), "a", "left as it was");
+    }
+
     /// Saving model settings refuses every reserved extra body field of the provider's wire format, and
     /// one format's field is fine in another (`mcp_servers` on Gemini, `instructions` on Anthropic).
     #[test]
@@ -3040,6 +3308,102 @@ mod tests {
         // Raising the creator's mode leaves them alone.
         db.set_code_session_permission_mode(&creator.id, "always-approve").unwrap();
         assert_eq!(mode(&child.id), "default");
+    }
+
+    #[test]
+    fn setting_a_mode_returns_exactly_the_created_sessions_it_lowered() {
+        let (db, _dir) = temp_db();
+        let mk = |mode: &str, by: Option<&str>| {
+            let id = db.create_code_session("/p", None, "grok", mode).unwrap().id;
+            if let Some(by) = by {
+                db.set_code_session_created_by(&id, by).unwrap();
+            }
+            id
+        };
+        let creator = mk("always-approve", None);
+        let child = mk("always-approve", Some(&creator));
+        let grand = mk("auto", Some(&child));
+        let strict = mk("default", Some(&creator));
+        let _other = mk("always-approve", None);
+        let set = |mode: &str| {
+            let mut ids = db.set_code_session_permission_mode(&creator, mode).unwrap().lowered;
+            ids.sort();
+            ids
+        };
+        let sorted = |mut ids: Vec<String>| {
+            ids.sort();
+            ids
+        };
+        assert_eq!(set("auto"), [child.clone()], "the grandchild was at auto already");
+        assert_eq!(set("default"), sorted(vec![child, grand]));
+        assert!(set("default").is_empty(), "nothing left to lower");
+        assert!(set("always-approve").is_empty(), "raising lowers nobody");
+        assert_eq!(db.get_code_session(&strict).unwrap().unwrap().permission_mode, "default");
+    }
+
+    #[test]
+    fn a_looser_session_below_a_stricter_one_is_lowered_too() {
+        let (db, _dir) = temp_db();
+        let mk = |mode: &str, by: Option<&str>| {
+            let id = db.create_code_session("/p", None, "grok", mode).unwrap().id;
+            if let Some(by) = by {
+                db.set_code_session_created_by(&id, by).unwrap();
+            }
+            id
+        };
+        let creator = mk("always-approve", None);
+        let child = mk("default", Some(&creator));
+        let grand = mk("always-approve", Some(&child));
+        // A loop in the creation tree ends the walk instead of repeating it.
+        db.set_code_session_created_by(&creator, &grand).unwrap();
+        let change = db.set_code_session_permission_mode(&creator, "auto").unwrap();
+        assert_eq!(change.lowered, [grand.clone()]);
+        assert_eq!(change.check, [child.clone(), grand.clone()], "a strict row is still checked");
+        let mode = |id: &str| db.get_code_session(id).unwrap().unwrap().permission_mode;
+        assert_eq!((mode(&child).as_str(), mode(&grand).as_str()), ("default", "auto"));
+        // Saved again: nothing to lower, all to check. Raised: neither.
+        let again = db.set_code_session_permission_mode(&creator, "auto").unwrap();
+        assert_eq!((again.lowered.len(), again.check.len()), (0, 2));
+        let raised = db.set_code_session_permission_mode(&creator, "always-approve").unwrap();
+        assert!(raised.lowered.is_empty() && raised.check.is_empty());
+    }
+
+    #[test]
+    fn a_mode_is_restored_only_when_nothing_wrote_it_since_and_within_the_creators() {
+        let (db, _dir) = temp_db();
+        let creator = db.create_code_session("/p", None, "codex", "always-approve").unwrap().id;
+        let child = db.create_code_session("/p", None, "codex", "always-approve").unwrap().id;
+        db.set_code_session_created_by(&child, &creator).unwrap();
+        let mode = || db.get_code_session(&child).unwrap().unwrap().permission_mode;
+        // Written again, with the same value: that one stands.
+        let first = db.set_code_session_permission_mode(&child, "default").unwrap();
+        db.set_code_session_permission_mode(&child, "default").unwrap();
+        assert!(db.restore_code_session_permission_mode(&child, &first).unwrap().is_none());
+        assert_eq!(mode(), "default");
+        // Untouched: restored.
+        db.set_code_session_permission_mode(&child, "always-approve").unwrap();
+        let change = db.set_code_session_permission_mode(&child, "default").unwrap();
+        assert!(db.restore_code_session_permission_mode(&child, &change).unwrap().is_some());
+        assert_eq!(mode(), "always-approve");
+        // The creator was lowered meanwhile, which didn't write the (stricter) child.
+        let change = db.set_code_session_permission_mode(&child, "default").unwrap();
+        db.set_code_session_permission_mode(&creator, "auto").unwrap();
+        assert!(db.restore_code_session_permission_mode(&child, &change).unwrap().is_some());
+        assert_eq!(mode(), "auto");
+    }
+
+    #[test]
+    fn a_created_session_is_capped_to_its_creators_mode_and_never_raised() {
+        let (db, _dir) = temp_db();
+        let creator = db.create_code_session("/p", None, "grok", "auto").unwrap().id;
+        let child = db.create_code_session("/p", None, "grok", "always-approve").unwrap().id;
+        let cap = || db.cap_code_session_mode_to_creator(&child).unwrap();
+        assert_eq!(cap(), "always-approve", "no creator, no cap");
+        db.set_code_session_created_by(&child, &creator).unwrap();
+        assert_eq!(cap(), "auto");
+        assert_eq!(db.get_code_session(&child).unwrap().unwrap().permission_mode, "auto");
+        db.set_code_session_permission_mode(&creator, "always-approve").unwrap();
+        assert_eq!(cap(), "auto");
     }
 
     #[test]
@@ -3322,5 +3686,112 @@ mod tests {
         let ids: Vec<String> = db.list_messages("c").unwrap().into_iter().map(|m| m.id).collect();
         assert_eq!(ids, ["m1", "m2", "m3"]);
         assert_eq!(db.search_messages("three", 5).unwrap().len(), 1);
+    }
+
+    /// The first `n` migrations without a transaction, as versions before pb-20261225-19 ran them.
+    fn migrate_unguarded(conn: &Connection, n: usize) {
+        for (i, sql) in MIGRATIONS[..n].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as i64).unwrap();
+        }
+    }
+
+    /// `user_version` and everything in `sqlite_master`.
+    fn version_and_schema(conn: &Connection) -> (i64, Vec<(String, String, Option<String>)>) {
+        let version = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let schema = conn
+            .prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        (version, schema)
+    }
+
+    /// pb-20261225-19: a migration that fails after its first statement leaves neither its schema change
+    /// nor a new version, so the next start can run it from its beginning.
+    #[test]
+    fn a_migration_that_fails_halfway_leaves_nothing_and_can_run_again() {
+        let dir = crate::test_support::TestDir::new("pb", "migrate-fail");
+        let path = dir.join("db.sqlite");
+        let first = "CREATE TABLE t (a INTEGER);";
+        let mut conn = Connection::open(&path).unwrap();
+        migrate(&mut conn, &[first]).unwrap();
+        let before = version_and_schema(&conn);
+        assert_eq!(before.0, 1);
+
+        let bad = "ALTER TABLE t ADD COLUMN b INTEGER; INSERT INTO missing VALUES (1);";
+        assert!(migrate(&mut conn, &[first, bad]).is_err());
+        drop(conn);
+
+        let mut conn = Connection::open(&path).unwrap();
+        assert_eq!(version_and_schema(&conn), before, "nothing of the failed migration stays");
+        let good = "ALTER TABLE t ADD COLUMN b INTEGER; INSERT INTO t VALUES (1, 2);";
+        migrate(&mut conn, &[first, good]).unwrap();
+        assert_eq!(version_and_schema(&conn).0, 2);
+        assert_eq!(conn.query_row("SELECT b FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
+
+    /// Every older version, an empty database included, ends with the schema and version that running the
+    /// migrations without transactions gives.
+    #[test]
+    fn migrating_from_every_version_gives_the_same_schema_as_without_transactions() {
+        let at_version = |n| {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            migrate_unguarded(&conn, n);
+            conn
+        };
+        let want = version_and_schema(&at_version(MIGRATIONS.len()));
+        assert_eq!(want.0, MIGRATIONS.len() as i64);
+        for n in 0..=MIGRATIONS.len() {
+            let mut conn = at_version(n);
+            migrate(&mut conn, MIGRATIONS).unwrap_or_else(|e| panic!("from version {n}: {e}"));
+            assert_eq!(version_and_schema(&conn), want, "from version {n}");
+        }
+    }
+
+    /// Run `open` on two threads that both find the old version: a third connection holds the write lock
+    /// until both have had time to read it and wait.
+    fn open_twice_at_once<T: Send>(path: &Path, open: impl Fn() -> Result<T> + Sync) -> [Result<T>; 2] {
+        let blocker = Connection::open(path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        std::thread::scope(|s| {
+            let (a, b) = (s.spawn(&open), s.spawn(&open));
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            blocker.execute_batch("COMMIT").unwrap();
+            [a.join().unwrap(), b.join().unwrap()]
+        })
+    }
+
+    #[test]
+    fn two_opens_at_once_run_each_migration_once() {
+        let dir = crate::test_support::TestDir::new("pb", "migrate-twice");
+
+        // Counted: the migration adds a row every time it runs.
+        let path = dir.join("count.sqlite");
+        let list = ["CREATE TABLE ran (n INTEGER);", "INSERT INTO ran VALUES (1);"];
+        let mut conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        migrate(&mut conn, &list[..1]).unwrap();
+        for r in open_twice_at_once(&path, || {
+            let mut conn = Connection::open(&path)?;
+            conn.busy_timeout(BUSY_TIMEOUT)?;
+            migrate(&mut conn, &list)
+        }) {
+            r.unwrap();
+        }
+        assert_eq!(conn.query_row("SELECT count(*) FROM ran", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(version_and_schema(&conn).0, 2);
+
+        // The real thing, on a database as version 19 left it. A repeated ALTER TABLE would fail.
+        let path = dir.join("db.sqlite");
+        let old = Connection::open(&path).unwrap();
+        old.pragma_update(None, "journal_mode", "WAL").unwrap();
+        migrate_unguarded(&old, 19);
+        for db in open_twice_at_once(&path, || Db::open(&path)) {
+            assert_eq!(db.unwrap().with_conn(|c| version_and_schema(c).0), MIGRATIONS.len() as i64);
+        }
     }
 }

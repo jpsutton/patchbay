@@ -118,8 +118,8 @@ pub struct Preferences {
     /// the agent for this many minutes (`code::stall`); 0 = off. Nothing is cancelled.
     pub stall_notice_minutes: u32,
     /// Turn on Codex's `default_mode_request_user_input` feature, so it asks questions through the
-    /// blocking tool (a question card) instead of `request_user_input_async`, whose questions the
-    /// ACP adapter drops. Off by default: Codex marks the feature under development.
+    /// blocking tool (a question card) instead of `request_user_input_async`, whose answers can
+    /// start a turn Patchbay doesn't track. Off by default: Codex marks the feature under development.
     pub codex_question_forms: bool,
 
     // ---- Grok Build ----

@@ -124,33 +124,32 @@ pub fn mode_allows(mode: &str, class: Class) -> bool {
     }
 }
 
-/// Agent config and instruction names, matched as any path component. One list: `protected` (what asks)
-/// and the team refresh trust check (what a worker commit may not change) both read it.
-pub(crate) const AGENT_CONFIG: &[&str] = &[
-    ".git", ".claude", ".cursor", ".grok", ".opencode", ".kilocode", ".codex", ".agents", ".agent", ".gemini", ".mcp.json",
-    "opencode.json", "opencode.jsonc", ".kilocoderules", ".cursorrules", "claude.local.md", "agents.override.md",
-];
-
 /// Whether these path components name agent config; `config.toml` counts only at the project root.
 pub(crate) fn agent_config_path(comps: &[&str]) -> bool {
-    comps.iter().any(|c| AGENT_CONFIG.iter().any(|d| same_component(c, d)))
+    #[cfg(windows)]
+    if comps.iter().any(|c| patchbay_agent::ambiguous_windows_name(c)) {
+        return true;
+    }
+    comps.iter().any(|c| patchbay_agent::AGENT_CONFIG.iter().any(|d| same_component(c, d)))
         || (comps.len() == 1 && same_component(comps[0], "config.toml"))
 }
 
 /// Inside the project, but git internals, the agents' own config and secrets still ask.
 fn protected(rel: &Path) -> bool {
-    let comps: Vec<&str> = rel.iter().filter_map(|c| c.to_str()).collect();
+    // A name that is not valid text cannot be compared, so it asks.
+    let Some(comps) = rel.iter().map(|c| c.to_str()).collect::<Option<Vec<_>>>() else { return true };
     if agent_config_path(&comps) {
         return true;
     }
     comps.last().is_some_and(|name| {
-        let lower = name.to_ascii_lowercase();
-        (lower == ".env" || lower.starts_with(".env.")) && lower != ".env.example"
+        let folded = patchbay_agent::fold_name(name);
+        // The exemption is for the plain spelling only.
+        (folded == ".env" || folded.starts_with(".env.")) && !name.eq_ignore_ascii_case(".env.example")
     })
 }
 
 fn same_component(actual: &str, expected: &str) -> bool {
-    actual.eq_ignore_ascii_case(expected)
+    patchbay_agent::same_name(actual, expected)
 }
 
 /// Hard floor for the native team worker, before saved rules or approval mode can answer.
@@ -173,7 +172,9 @@ fn resolve(root: &Path, p: &str) -> Option<PathBuf> {
 fn resolve_with(root: &Path, p: &str, canon: &dyn Fn(&Path) -> std::io::Result<PathBuf>) -> Option<PathBuf> {
     use std::path::Component;
     let p = p.strip_prefix("file://").unwrap_or(p);
-    let joined = if Path::new(p).is_absolute() { PathBuf::from(p) } else { root.join(p) };
+    let p = patchbay_agent::normalize_windows_path(Path::new(p));
+    let joined = if p.is_absolute() { p.into_owned() } else { root.join(p) };
+    let joined = patchbay_agent::normalize_windows_path(&joined);
     let comps: Vec<Component> = joined.components().collect();
     // The longest prefix that exists resolves on disk, symlinks and `..` included; the rest
     // can only be followed by hand.
@@ -234,6 +235,10 @@ fn paths_of(tool_call: &Value) -> Vec<String> {
 
 /// Whether every path is inside the project and none is protected; `None` when one can't be read.
 fn all_inside(cwd: &str, paths: &[String]) -> Option<bool> {
+    #[cfg(windows)]
+    if paths.iter().any(|p| patchbay_agent::ambiguous_windows_path(Path::new(p.strip_prefix("file://").unwrap_or(p)))) {
+        return Some(false);
+    }
     let root = Path::new(cwd).canonicalize().ok()?;
     for p in paths {
         // Before anything is resolved: a path that is, or goes through a link to, another machine's
@@ -343,6 +348,43 @@ mod tests {
     fn protected_components_match_case_insensitively() {
         for rel in ["Config.toml", ".GIT/hooks/x", ".Codex/config.toml", ".MCP.JSON"] {
             assert!(protected(Path::new(rel)), "{rel}");
+        }
+    }
+
+    /// New files, in the project root and in a subfolder, in Auto edits.
+    #[test]
+    fn names_are_compared_after_case_folding() {
+        let (_d, cwd, _) = project();
+        let asks = |path: &str| decide("auto", &[], &cwd, &edit(path), &claude_opts()).is_none();
+        for path in [
+            ".mcp.j\u{17f}on", "src/.mcp.j\u{17f}on", ".cur\u{17f}orrules", "src/.cur\u{17f}or/a",
+            ".\u{212a}ilocode/a", "src/.\u{212a}ilocoderules", "con\u{fb01}g.toml",
+            ".g\u{200b}it/hooks/x", "src/.g\u{200b}it/config",
+            ".en\u{200b}v", "src/.ENV\u{200b}.local", ".env.e\u{200b}xample",
+        ] {
+            assert!(asks(path), "{path:?}");
+        }
+        for path in [".env.example", ".ENV.Example", "src/con\u{fb01}g.toml", "caf\u{e9}.md", "stra\u{df}e.rs", "\u{8a2d}\u{5b9a}.md", "src/\u{8a2d}\u{5b9a}/a.rs"] {
+            assert!(!asks(path), "{path:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_is_not_valid_text_is_protected() {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(protected(Path::new(std::ffi::OsStr::from_bytes(b"src/odd\xff/a.rs"))));
+        assert!(!protected(Path::new("src/odd/a.rs")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_names_that_cannot_be_judged_are_outside() {
+        let root = crate::test_support::TestDir::new("pb", "windows-path-names");
+        let options = json!([{"kind":"allow_once"},{"kind":"reject_once"}]);
+        for path in ["missing./file.txt", "missing /file.txt", "file.txt:summary", "nul.txt", "src/COM1", "C:file.txt"] {
+            let call = json!({"kind":"edit","rawInput":{"file_path":path}});
+            assert_eq!(classify(&call, &options, &root.to_string_lossy()), Class::Outside, "{path}");
         }
     }
 

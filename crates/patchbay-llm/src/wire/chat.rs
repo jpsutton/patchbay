@@ -19,7 +19,7 @@ pub fn body(cfg: &Config, req: &Request) -> Value {
     for m in &req.messages {
         match m.role {
             Role::User => user_messages(m, &mut messages),
-            Role::Assistant => messages.push(assistant_message(m, send_reasoning(cfg))),
+            Role::Assistant => messages.extend(assistant_message(m, send_reasoning(cfg))),
         }
     }
     let mut b = json!({
@@ -121,7 +121,7 @@ fn send_reasoning(cfg: &Config) -> bool {
     cfg.send_reasoning && !is_openai(cfg)
 }
 
-fn assistant_message(m: &Message, with_reasoning: bool) -> Value {
+fn assistant_message(m: &Message, with_reasoning: bool) -> Option<Value> {
     let text = m.text();
     let calls: Vec<Value> = m
         .tool_calls()
@@ -135,11 +135,12 @@ fn assistant_message(m: &Message, with_reasoning: bool) -> Value {
             }})
         })
         .collect();
+    if text.is_empty() && calls.is_empty() {
+        return None;
+    }
     let mut msg = json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) }});
     if !calls.is_empty() {
         msg["tool_calls"] = json!(calls);
-    } else if text.is_empty() {
-        msg["content"] = json!("");
     }
     if with_reasoning {
         let reasoning: Vec<&str> = m
@@ -154,7 +155,7 @@ fn assistant_message(m: &Message, with_reasoning: bool) -> Value {
             msg["reasoning_content"] = json!(reasoning.join("\n\n"));
         }
     }
-    msg
+    Some(msg)
 }
 
 #[derive(Default)]
@@ -369,6 +370,31 @@ mod tests {
         assert_eq!(b["messages"][2]["tool_calls"][0]["function"]["arguments"], "{\"path\":\"a\"}");
         assert_eq!(b["messages"][3], json!({"role": "tool", "tool_call_id": "c1", "content": "contents"}));
         assert_eq!(b["tools"][0]["function"]["name"], "read");
+    }
+
+    #[test]
+    fn omits_empty_assistant_messages_and_keeps_tool_calls() {
+        let mut req = Request::simple("sys", "hi");
+        req.messages.push(Message::with_parts(Role::Assistant, vec![]));
+        req.messages.push(Message::with_parts(
+            Role::Assistant,
+            vec![Part::Reasoning { text: "thinking".into(), signature: None, opaque: None }],
+        ));
+        req.messages.push(Message::with_parts(
+            Role::Assistant,
+            vec![Part::ToolCall(ToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: json!({}),
+                signature: None,
+            })],
+        ));
+
+        let b = body(&cfg(), &req);
+        assert_eq!(b["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(b["messages"][2]["role"], "assistant");
+        assert!(b["messages"][2]["content"].is_null());
+        assert_eq!(b["messages"][2]["tool_calls"][0]["id"], "c1");
     }
 
     #[test]

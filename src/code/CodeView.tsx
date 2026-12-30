@@ -49,6 +49,7 @@ import { MobilePlanUsage } from "../components/MobilePlanUsage";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { QuestionCard } from "./QuestionCard";
 import { PermissionCard, PlanDocCard, planDocOf, StopButton, ToolCallCard, ToolGroup } from "./ToolCallCard";
+import { groupSummary } from "./toolTiming";
 import { toolDescription } from "./toolLabel";
 import { SignInCard } from "./SignInCard";
 import { WorkingIndicator } from "./WorkingIndicator";
@@ -71,7 +72,7 @@ import { GoalChip } from "./GoalChip";
 import { PaneContext, useViewAction, ViewActive } from "../lib/shortcuts";
 import { usePaneSession } from "../lib/pane";
 import { useRememberedOpen } from "../lib/rowMemory";
-import { restartBlocked } from "../lib/roles";
+import { restartBlocked, sessionModelRemoved } from "../lib/roles";
 import { restartRoleSession, restartTeamMember, useTeamRoles } from "../lib/teamRoles";
 import { enqueueSpeech, speakingNow, stopSpeech } from "../lib/speech";
 import { liveCursorNow, takeLiveProse, takeLiveQuestions, type LiveCursor, type LiveQuestionCursor } from "../lib/spokenText";
@@ -451,7 +452,7 @@ function Thought({ text }: { text: string }) {
         Thinking
       </button>
       {open && (
-        <div className="mt-2 whitespace-pre-wrap border-l-2 border-line pl-3 leading-relaxed text-muted">{text}</div>
+        <div className="mt-2 whitespace-pre-wrap [overflow-wrap:anywhere] border-l-2 border-line pl-3 leading-relaxed text-muted">{text}</div>
       )}
     </div>
   );
@@ -475,7 +476,7 @@ function HarnessEntry({ text }: { text: string }) {
         <span className="truncate font-mono">{tags.join(", ")}</span>
       </button>
       {open && (
-        <div className="mt-1 max-h-80 overflow-auto whitespace-pre-wrap border-l-2 border-line pl-3 font-mono leading-relaxed text-faint">
+        <div className="mt-1 max-h-80 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere] border-l-2 border-line pl-3 font-mono leading-relaxed text-faint">
           {text}
         </div>
       )}
@@ -561,7 +562,7 @@ function UserEntry({
       )}
       {body && (
         <div
-          className={`max-w-[82%] whitespace-pre-wrap rounded-[16px_16px_4px_16px] border px-3.5 py-2.5 leading-6 ${
+          className={`max-w-[82%] whitespace-pre-wrap [overflow-wrap:anywhere] rounded-[16px_16px_4px_16px] border px-3.5 py-2.5 leading-6 ${
             fromAgent ? "border-accent/35 bg-accent/[0.04]" : fromScheduled ? "border-warn/35 bg-warn/[0.04]" : "border-line bg-panel-2"
           }`}
           data-origin={fromAgent ? "agent" : fromScheduled ? "scheduled" : undefined}
@@ -677,6 +678,7 @@ const EntryView = memo(function EntryView({
   tc,
   perm,
   autoApproved,
+  timing,
   cwd,
   editing,
   canEdit,
@@ -702,6 +704,8 @@ const EntryView = memo(function EntryView({
   tc?: AcpToolCall;
   perm?: Permission;
   autoApproved?: string;
+  /** Show the call's run time (Patchbay's own agent), counting while it runs when `live`. */
+  timing?: "live" | "replay";
   cwd: string;
   editing: boolean;
   canEdit: boolean;
@@ -759,7 +763,7 @@ const EntryView = memo(function EntryView({
       if (perm) return <PermissionCard requestId={perm.requestId} request={perm.request} live={tc} cwd={cwd} />;
       const doc = tc && planDocOf(tc);
       if (doc) return <PlanDocCard name={doc.name} text={doc.text} />;
-      return tc ? <ToolCallCard tc={tc} autoApproved={autoApproved} /> : null;
+      return tc ? <ToolCallCard tc={tc} autoApproved={autoApproved} timing={timing} /> : null;
     }
     case "error":
       return <CodeErrorEntry text={e.text} onCompact={onCompact} onRewind={onRewind} />;
@@ -995,12 +999,21 @@ function runsOf(entries: Entry[], s: Pick<CodeState, "toolCalls" | "permissions"
   return out;
 }
 
-/** A run as one transcript row: `key` keeps each entry's row (and measured height) across renders. */
-function runRow(r: Run, key: string, dim: boolean, one: (e: Entry, i: number) => ReactNode, calls: Record<string, AcpToolCall>): TranscriptRow {
+/**
+ * A run as one transcript row: `key` keeps each entry's row (and measured height) across renders.
+ * `own`: the calls are Patchbay's own agent's, so a group of them gets a summary line.
+ */
+function runRow(r: Run, key: string, dim: boolean, one: (e: Entry, i: number) => ReactNode, calls: Record<string, AcpToolCall>, own: boolean): TranscriptRow {
   const textOf = (e: Entry) => entryText(e, e.kind === "tool" ? calls[e.id] : undefined);
-  return "tools" in r
-    ? { key: `${key}g${r.tools[0].i}`, dim, text: r.tools.map(({ e }) => textOf(e)).join("\n"), render: () => <ToolGroup>{r.tools.map(({ e, i }) => one(e, i))}</ToolGroup> }
-    : { key: `${key}${r.i}`, dim, text: textOf(r.e), render: () => one(r.e, r.i) };
+  if (!("tools" in r)) return { key: `${key}${r.i}`, dim, text: textOf(r.e), render: () => one(r.e, r.i) };
+  const summary = own ? groupSummary(r.tools.flatMap(({ e }) => (e.kind === "tool" && calls[e.id]) || [])) : null;
+  return {
+    key: `${key}g${r.tools[0].i}`,
+    dim,
+    // The summary is on the page, so find has to count it too.
+    text: [...(summary ? [summary] : []), ...r.tools.map(({ e }) => textOf(e))].join("\n"),
+    render: () => <ToolGroup summary={summary}>{r.tools.map(({ e, i }) => one(e, i))}</ToolGroup>,
+  };
 }
 
 /**
@@ -1582,7 +1595,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
   // What the session is waiting on, said plainly. A phone reaches it through a gateway, so it
   // can be reconnecting, or catching up on a session whose agent already runs.
   const reconnecting = remote && !!mesh?.phase && mesh.phase !== "online";
-  const canSend = (ready || status === "idle" || status === "exited") && !hostOffline && !reconnecting;
+  const modelRemoved = usesPatchbayModels(session.agent) && sessionModelRemoved(session, s, models, mesh?.nodeId);
+  const canSend = (ready || status === "idle" || status === "exited") && !hostOffline && !reconnecting && !modelRemoved;
   const waiting = reconnecting
     ? "Reconnecting…"
     : remote && status === "idle"
@@ -1594,7 +1608,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
         : null;
   // A catalog agent that never started (its model was removed with its provider) offers no models of its own:
   // list the catalog, so the session can be pointed at any Patchbay model.
-  const agentOffersModels = !!s?.models?.availableModels.length;
+  // An agent that stopped leaves its old list behind, which may still name the removed model.
+  const agentOffersModels = !modelRemoved && !!s?.models?.availableModels.length;
   const acpModels =
     agentOffersModels || !usesPatchbayModels(session.agent) || models.length === 0
       ? s?.models
@@ -1791,6 +1806,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
   // The transcript as rows, mounted only near the viewport: earlier agents' part, the cached
   // history, the plan, then this agent's entries.
   const rows: TranscriptRow[] = [];
+  const own = session.agent === "patchbay";
   if (s?.earlier) {
     const calls = s.earlier.toolCalls;
     rows.push({
@@ -1806,7 +1822,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
       rows.push(
         runRow(r, "e", true, (e, i) => (
           <EntryView key={i} e={e} i={i} tc={e.kind === "tool" ? calls[e.id] : undefined} cwd={session.cwd} editing={false} canEdit={false} speechId={`${session.id}:earlier:${i}`} settled sessionId={session.id} />
-        ), calls),
+        ), calls, false),
       );
     }
     rows.push({ key: "earlier-end", dim: true, render: () => <div className="border-t border-line" /> });
@@ -1825,8 +1841,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
     for (const r of runs) {
       rows.push(
         runRow(r, `o${page.id}_`, false, (e, i) => (
-          <EntryView key={i} e={e} i={i} tc={e.kind === "tool" ? calls[e.id] : undefined} cwd={session.cwd} editing={false} canEdit={false} speechId={`${session.id}:older${page.id}:${i}`} settled sessionId={session.id} />
-        ), calls),
+          <EntryView key={i} e={e} i={i} tc={e.kind === "tool" ? calls[e.id] : undefined} cwd={session.cwd} editing={false} canEdit={false} speechId={`${session.id}:older${page.id}:${i}`} settled sessionId={session.id} timing={own ? "replay" : undefined} />
+        ), calls, own),
       );
     }
   }
@@ -1846,8 +1862,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
     for (const r of historyRuns) {
       rows.push(
         runRow(r, "h", ready, (e, i) => (
-          <EntryView key={i} e={e} i={i} tc={e.kind === "tool" ? calls[e.id] : undefined} cwd={session.cwd} editing={false} canEdit={false} speechId={`${session.id}:history:${i}`} settled sessionId={session.id} />
-        ), calls),
+          <EntryView key={i} e={e} i={i} tc={e.kind === "tool" ? calls[e.id] : undefined} cwd={session.cwd} editing={false} canEdit={false} speechId={`${session.id}:history:${i}`} settled sessionId={session.id} timing={own ? "replay" : undefined} />
+        ), calls, own),
       );
     }
     if (ready) rows.push({ key: "history-end", dim: true, render: () => <div className="border-t border-line" /> });
@@ -1892,8 +1908,9 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
                 : undefined
             }
             sessionId={session.id}
+            timing={own ? (ready ? "live" : "replay") : undefined}
           />
-        ), s.toolCalls),
+        ), s.toolCalls, own),
       );
     }
   }
@@ -2374,6 +2391,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
                   <SignInCard
                     key={session.id}
                     sessionId={session.id}
+                    agent={session.agent}
                     cwd={session.cwd}
                     message={s.auth.message}
                     methods={s.auth.methods}
@@ -2470,6 +2488,11 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
                 </span>
               </button>
             )}
+            {modelRemoved && (
+              <div role="status" className="mb-2 rounded-lg border border-warn/35 bg-warn/[0.04] px-3 py-2.5 text-xs">
+                The model this session used was removed. Pick another model to continue.
+              </div>
+            )}
             <Composer
               draftKey={`code:${session.id}`}
               busy={working}
@@ -2508,6 +2531,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
                       : "Queue a message for when the agent finishes…"
                     : canSend
                     ? `Ask the agent…${s?.commands?.length ? "  / for commands, @ for files" : "  @ for files"}`
+                    : modelRemoved
+                    ? "Pick another model to continue"
                     : (waiting ?? (s?.auth ? "Sign in to start the agent" : "Agent not running"))
               }
               warnNoVision={model ? !model.vision : false}
@@ -2649,7 +2674,8 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
             />
             <aside
               role="dialog"
-              aria-modal="true"
+              // Not in an unfocused split pane: Escape doesn't close it there, so it must not block Stop.
+              aria-modal={isDrawerOpen}
               aria-label={blade === "activity" ? "Activity" : blade === "files" ? "Files" : "Changes"}
               className="absolute right-0 top-0 bottom-0 z-40 flex w-[88%] max-w-[420px] flex-col border-l border-line bg-bg shadow-2xl"
             >

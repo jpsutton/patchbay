@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { api, errorText, usesPatchbayModels, type AgentId, type AgentInfo, type CodeSession, type MeshMember } from "../lib/ipc";
+import { api, errorText, usesPatchbayModels, type AgentId, type AgentInfo, type CodeSession, type MeshMember, type RoleChoice } from "../lib/ipc";
+import { effectiveAgent, effectiveModel, phoneHasFullAccess, staleModelRef, takeoverArg } from "../lib/roles";
 import { useStore } from "../lib/store";
 import { ChevronLeftIcon, ChevronRightIcon, MonitorIcon, XIcon } from "../components/icons";
 import { Dot } from "../components/Dot";
 import { ModelOptions } from "../components/ModelOptions";
+import { TakeoverSelect } from "../components/TakeoverSelect";
 
 /** What a computer offers for a new session (gateway.rs, `new_session_options_local`). */
 interface Options {
@@ -44,6 +46,7 @@ function matchesFolder(query: string, name: string): boolean {
 
 const rowCls = "flex w-full items-center gap-3 px-4 py-3 text-left text-[15px] active:bg-panel-2";
 const labelCls = "px-4 pb-1.5 pt-5 font-mono text-[11px] uppercase tracking-[0.06em] text-faint";
+const selectCls = "h-11 w-full min-w-0 rounded-[10px] border border-border bg-raised px-3 text-[15px] text-fg outline-none";
 const searchCls =
   "h-10 w-full rounded-[10px] border border-border bg-raised px-3 text-[15px] text-fg outline-none placeholder:text-faint";
 
@@ -84,6 +87,37 @@ export function NewSessionSheet({
   const [recentFilter, setRecentFilter] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  /** The person changed this field here: a role's default must not override it. */
+  const [agentTouched, setAgentTouched] = useState(false);
+  const [modelTouched, setModelTouched] = useState(false);
+  // Optional role, as in the desktop's dialog: its text is sent as the first message. Full access only (the host checks).
+  const mayPickRole = useStore((s) => phoneHasFullAccess(s.mesh));
+  const [roles, setRoles] = useState<RoleChoice[]>([]);
+  const [rolesErr, setRolesErr] = useState<string | null>(null);
+  const [roleId, setRoleId] = useState("");
+  const [takesOver, setTakesOver] = useState("");
+  const role = mayPickRole ? roles.find((r) => r.id === roleId) : undefined;
+  useEffect(() => {
+    if (!mayPickRole) return;
+    api.listRoleChoices().then(
+      (r) => {
+        setRoles(r);
+        setRolesErr(null);
+      },
+      (e) => setRolesErr(errorText(e)),
+    );
+  }, [mayPickRole]);
+
+  // A role's saved defaults prefill the form; an explicit choice made here always wins.
+  useEffect(() => {
+    if (!opts) return;
+    const usable = opts.agents.filter((a) => a.available).map((a) => a.id);
+    const fallback = usable.includes(opts.defaultAgent) ? opts.defaultAgent : (usable[0] ?? null);
+    setAgent((cur) => effectiveAgent(agentTouched, cur, role, usable, fallback));
+  }, [role, opts, agentTouched]);
+  useEffect(() => {
+    setModelRef((cur) => effectiveModel(modelTouched, cur, role, useStore.getState().defaultModelRef));
+  }, [role, modelTouched]);
 
   useEffect(() => {
     if (!host) return;
@@ -94,6 +128,7 @@ export function NewSessionSheet({
     setBrowseFilter("");
     setRecentFilter("");
     setErr(null);
+    setAgentTouched(false);
     call.options(host).then(
       (o) => {
         if (!live) return;
@@ -121,7 +156,9 @@ export function NewSessionSheet({
   };
 
   const pickModel = !!agent && usesPatchbayModels(agent) && models.length > 0;
-  const ready = !!host && !!agent && !!folder && !busy && (!pickModel || !!modelRef);
+  // A role's saved model that no longer exists stays visible and cannot be started: never silently swap it.
+  const staleModel = pickModel && staleModelRef(modelRef, models);
+  const ready = !!host && !!agent && !!folder && !busy && (!pickModel || (!!modelRef && !staleModel));
   const start = async () => {
     if (!host || !agent || !folder) return;
     setBusy(true);
@@ -131,6 +168,12 @@ export function NewSessionSheet({
       // A new session is an explicit start: opening a stopped session starts nothing (pb-20261117-08),
       // and without a running agent the composer's model and option chips stay empty until a restart.
       await api.codeStart(s.id).catch((e) => st.setToast(`The session was made but its agent did not start: ${errorText(e)}`));
+      // The session exists either way; a failed first message leaves it without its role.
+      if (role) {
+        await api
+          .applySessionRole(s.id, role.id, takeoverArg(role, takesOver))
+          .catch((e) => st.setToast(`The session was made but its role's first message was not sent: ${errorText(e)}`));
+      }
       await st.refreshCodeSessions();
       // The gateway's list can lag the host that made it: show the new session either way.
       if (!useStore.getState().codeSessions.some((x) => x.id === s.id)) {
@@ -248,7 +291,10 @@ export function NewSessionSheet({
                   className="h-11 w-full rounded-[10px] border border-border bg-raised px-3 text-[15px] text-fg outline-none"
                   value={agent ?? ""}
                   aria-label="Coding agent"
-                  onChange={(e) => setAgent(e.target.value as AgentId)}
+                  onChange={(e) => {
+                    setAgentTouched(true);
+                    setAgent(e.target.value as AgentId);
+                  }}
                 >
                   {agents.map((a) => (
                     <option key={a.id} value={a.id}>
@@ -267,10 +313,49 @@ export function NewSessionSheet({
                     className="h-11 w-full rounded-[10px] border border-border bg-raised px-3 text-[15px] text-fg outline-none"
                     value={modelRef ?? ""}
                     aria-label="Model"
-                    onChange={(e) => setModelRef(e.target.value)}
+                    onChange={(e) => {
+                      setModelTouched(true);
+                      setModelRef(e.target.value);
+                    }}
                   >
+                    {staleModel && <option value={modelRef ?? ""}>Unavailable ({modelRef})</option>}
                     <ModelOptions value={modelRef} />
                   </select>
+                  {staleModel && <p className="pt-1 text-[13px] text-danger">This role's model is no longer available. Pick a model.</p>}
+                </div>
+              </>
+            )}
+
+            {mayPickRole && (roles.length > 0 || rolesErr) && (
+              <>
+                <div className={labelCls}>Role</div>
+                <div className="flex flex-col gap-2 px-4">
+                  {rolesErr ? (
+                    <div className="text-[13px] text-muted">{rolesErr}</div>
+                  ) : (
+                    <select
+                      className={selectCls}
+                      value={roleId}
+                      aria-label="Role"
+                      onChange={(e) => {
+                        setRoleId(e.target.value);
+                        setTakesOver("");
+                      }}
+                    >
+                      <option value="">No role</option>
+                      {roles.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  {role?.takeover && (
+                    <label className="flex flex-col gap-1 text-[13px] text-muted">
+                      Takes over from
+                      <TakeoverSelect className={selectCls} value={takesOver} onChange={setTakesOver} />
+                    </label>
+                  )}
                 </div>
               </>
             )}

@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { useStore } from "../lib/store";
 import { keyLabel, SHORTCUTS } from "../lib/shortcuts";
+import { opensWindows } from "../lib/platform";
 
 export function ShortcutsDialog() {
   const open = useStore((s) => s.shortcutsOpen);
@@ -25,7 +26,7 @@ export function ShortcutsDialog() {
     { keys: sendKey === "mod-enter" ? "Enter" : "Shift+Enter", label: "New line" },
     { keys: sendKey === "mod-enter" ? "Mod+Shift+Enter" : "Mod+Enter", label: "Send now (Code, stops the agent's current turn)" },
     { keys: "/", label: "Slash commands (Code, at the start of a message)" },
-    ...SHORTCUTS,
+    ...SHORTCUTS.filter((s) => !s.desktop || opensWindows()),
   ];
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-6 backdrop-blur-[2px]" onClick={() => setOpen(false)}>

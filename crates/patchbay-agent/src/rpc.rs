@@ -31,6 +31,15 @@ impl RpcError {
         Self::new(-32603, message)
     }
 
+    /// The model a session is on is no longer in the catalog. `data.kind` tells the client apart from
+    /// a session that cannot be loaded, so it does not start a new one.
+    pub fn model_removed(model: &str) -> Self {
+        RpcError {
+            data: Some(json!({"kind": "model_removed", "model": model})),
+            ..Self::invalid_params(format!("model {model} was removed; pick another model"))
+        }
+    }
+
     fn to_json(&self) -> Value {
         let mut e = json!({"code": self.code, "message": self.message});
         if let Some(d) = &self.data {

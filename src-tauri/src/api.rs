@@ -179,7 +179,8 @@ commands! {
     discover_models(provider_id);
     list_models();
     save_model(input);
-    delete_model(id);
+    model_session_usage(id);
+    delete_model(id, replacement_id);
     get_preferences();
     set_preferences(prefs);
     synthesize_speech(provider_id, base_url, model, voice, text, stream_id, on_audio);
@@ -276,7 +277,7 @@ commands! {
     mesh_chat_streams();
     browser_access_status();
     browser_access_set(enabled, listen);
-    browser_pair_start();
+    browser_pair_start(url);
     browser_pair_cancel();
     browser_pair_finish(name);
     browser_device_remove(id);
@@ -350,8 +351,8 @@ async fn browser_access_set(state: &AppState, enabled: Option<bool>, listen: Opt
     browser_access::cmd::set(state, enabled, listen)
 }
 
-async fn browser_pair_start(state: &AppState) -> CmdResult<Value> {
-    browser_access::cmd::pair_start(state)
+async fn browser_pair_start(state: &AppState, url: Option<String>) -> CmdResult<Value> {
+    browser_access::cmd::pair_start(state, url)
 }
 
 async fn browser_pair_cancel(state: &AppState) -> CmdResult<Value> {

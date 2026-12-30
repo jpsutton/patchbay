@@ -81,6 +81,18 @@ pub fn from_ext(method: &str, raw: &Value) -> Option<QuestionForm> {
     None
 }
 
+/// The questions of a form Codex sends without waiting for the answer (`request_user_input_async`),
+/// or `None` for any other call. codex-acp puts each question in its field's title.
+pub fn codex_async(method: &str, raw: &Value) -> Option<Vec<String>> {
+    if !method.contains("elicitation") || raw["_meta"]["codex"]["delivery"] != "async" {
+        return None;
+    }
+    let Some(props) = raw["requestedSchema"]["properties"].as_object() else { return Some(Vec::new()) };
+    let mut fields: Vec<_> = props.iter().filter(|(_, f)| f["_meta"]["codex"]["role"] != "user_note").collect();
+    fields.sort_by_key(|(k, _)| field_rank(k));
+    Some(fields.into_iter().map(|(k, f)| f["title"].as_str().unwrap_or(k).to_owned()).collect())
+}
+
 /// Option id Patchbay's own agent offers to say "the user may type an answer". It is not a
 /// button: the card shows a text field instead, and the reply is this id, a colon and the text.
 const OTHER_ID: &str = "__ask_question_other__";
@@ -237,6 +249,8 @@ fn elicitation_form(raw: &Value) -> Option<QuestionForm> {
         .collect();
     keys.sort_by(|a, b| field_rank(a).cmp(&field_rank(b)).then(a.cmp(b)));
     let single = keys.len() == 1;
+    // Codex puts the question in the title and only a short header in the description.
+    let codex = raw["_meta"]["codex"].is_object();
     let mut questions = Vec::new();
     for key in keys {
         let field = &props[key];
@@ -244,7 +258,8 @@ fn elicitation_form(raw: &Value) -> Option<QuestionForm> {
         if options.is_empty() {
             continue;
         }
-        let own = field["description"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        let text = |k: &str| field[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        let own = if codex { text("title").or_else(|| text("description")) } else { text("description") };
         let prompt = own.unwrap_or_else(|| {
             if single && !message.is_empty() {
                 message.to_owned()
@@ -349,6 +364,61 @@ mod tests {
         let resp = grok_response(&[]);
         assert_eq!(resp["answers"], json!({}));
         assert!(resp.get("annotations").is_none());
+    }
+
+    /// The form codex-acp 2.12.1 sends for `request_user_input_async`, with and without options.
+    #[test]
+    fn codex_async_questions_are_told_apart() {
+        let raw = json!({
+            "mode": "form",
+            "message": "Codex keeps working while you answer. Your answer continues the conversation.",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "question_0": {
+                        "title": "Which database?",
+                        "type": "string",
+                        "oneOf": [{ "const": "SQLite", "title": "SQLite" }, { "const": "Postgres", "title": "Postgres" }]
+                    },
+                    "question_0_note": {
+                        "title": "Additional answer or note", "type": "string",
+                        "_meta": { "codex": { "questionId": "question_0", "role": "user_note" } }
+                    },
+                    "question_1": { "title": "Which name?", "type": "string" }
+                }
+            },
+            "_meta": { "codex": { "delivery": "async" } }
+        });
+        assert_eq!(codex_async("elicitation/create", &raw).unwrap(), ["Which database?", "Which name?"]);
+        let mut waits = raw;
+        waits["_meta"] = json!({ "codex": { "autoResolutionMs": null } });
+        assert_eq!(codex_async("elicitation/create", &waits), None);
+    }
+
+    /// The form codex-acp 2.12.1 sends for `request_user_input`: a header beside each question.
+    #[test]
+    fn a_codex_question_shows_the_question_and_not_its_header() {
+        let field = |question: &str, header: &str| {
+            json!({
+                "title": question, "description": header, "type": "string",
+                "_meta": { "codex": { "isOther": false, "isSecret": false } },
+                "oneOf": [{ "const": "Yes", "title": "Yes" }, { "const": "No", "title": "No" }]
+            })
+        };
+        let form = |properties: Value| {
+            let raw = json!({
+                "mode": "form",
+                "message": "Codex needs your input to continue.",
+                "requestedSchema": { "type": "object", "properties": properties },
+                "_meta": { "codex": { "autoResolutionMs": null } }
+            });
+            from_ext("elicitation/create", &raw).unwrap()
+        };
+        let one = form(json!({ "db": field("Move the database now?", "Database") }));
+        assert_eq!(one.questions[0].prompt, "Move the database now?");
+        let two = form(json!({ "a": field("Move it now?", "Move"), "b": field("Keep a copy?", "Copy") }));
+        assert_eq!(two.questions[0].prompt, "Move it now?");
+        assert_eq!(two.questions[1].prompt, "Keep a copy?");
     }
 
     #[test]

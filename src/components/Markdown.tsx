@@ -7,6 +7,7 @@ import { normalizeMath } from "../lib/math";
 import { gfmPlugin } from "../lib/gfm";
 import { isExternalUrl, openExternal } from "../lib/external";
 import { SessionImage } from "./AgentImage";
+import { copyText } from "./CopyButton";
 import { CheckIcon, CopyIcon } from "./icons";
 import { FileLink, InLinkContext } from "./FileLink";
 import { SessionLink } from "./SessionLink";
@@ -153,8 +154,8 @@ export function CodeBlock({
         )}
         <button
           className={`flex items-center gap-1.5 rounded-md px-2 py-1 hover:bg-panel-2 hover:text-fg ${copied ? "text-ok" : ""}`}
-          onClick={() => {
-            navigator.clipboard.writeText(code);
+          onClick={async () => {
+            if (!(await copyText(code))) return;
             setCopied(true);
             setTimeout(() => setCopied(false), 1200);
           }}

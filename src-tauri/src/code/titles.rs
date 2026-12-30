@@ -1,7 +1,8 @@
 //! Code session titles. A new session takes its first prompt's first line at once. After that it
 //! takes the agent's own titles (ACP `session_info_update`), or, from agents that send none, a
 //! Patchbay model call after the first and third turns. A title someone typed pins the session
-//! until they ask for an automatic one again. A handoff to another agent or computer keeps the
+//! until they ask for an automatic one again, and so does the title of a session started from a
+//! library role (`roles::role_title`). A handoff to another agent or computer keeps the
 //! title: the agent that takes over sees only the handoff note.
 
 use std::collections::HashMap;
@@ -88,6 +89,24 @@ impl Titles {
         self.0.lock().unwrap().get(id).is_some_and(|t| t.agent_titled)
     }
 
+    /// The agent renames its session: `write` saves the title and says whether it did. Only a saved one makes
+    /// Patchbay's own title call skip the session. The lock is held over both, so that call (`unless_agent_titled`)
+    /// writes either before this title or not at all.
+    pub fn agent_rename(&self, id: &str, write: impl FnOnce() -> Result<bool>) -> Result<bool> {
+        let mut all = self.0.lock().unwrap();
+        let saved = write()?;
+        if saved {
+            all.entry(id.to_owned()).or_default().agent_titled = true;
+        }
+        Ok(saved)
+    }
+
+    /// Saves the title from Patchbay's own call with `write`, unless the agent named the session meanwhile.
+    pub fn unless_agent_titled(&self, id: &str, write: impl FnOnce() -> Result<bool>) -> Result<bool> {
+        let all = self.0.lock().unwrap();
+        if all.get(id).is_some_and(|t| t.agent_titled) { Ok(false) } else { write() }
+    }
+
     /// The turn ended. Returns the conversation so far when Patchbay should name the session now.
     pub fn on_turn_end(&self, id: &str, completed: bool) -> Option<String> {
         let mut all = self.0.lock().unwrap();
@@ -113,10 +132,19 @@ fn context(lines: &[String]) -> String {
     }
 }
 
+/// The last part of a folder path, written on any system.
+pub fn folder_name(cwd: &str) -> Option<&str> {
+    cwd.rsplit(['/', '\\']).find(|p| !p.is_empty())
+}
+
+/// Nobody and nothing named the session yet: it still has its default title.
+pub fn unnamed(session: &CodeSession) -> bool {
+    !session.title_manual && (session.title == NEW_SESSION_TITLE || Some(session.title.as_str()) == folder_name(&session.cwd))
+}
+
 /// The first prompt's first line, for a session still named by default. `None` once named.
 pub fn first_line_title(session: &CodeSession, text: &str) -> Option<String> {
-    let folder = session.cwd.rsplit(['/', '\\']).find(|p| !p.is_empty());
-    if session.title_manual || (session.title != NEW_SESSION_TITLE && Some(session.title.as_str()) != folder) {
+    if !unnamed(session) {
         return None;
     }
     let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
@@ -214,6 +242,49 @@ mod tests {
         titles.on_prompt("s", "fix it", || None);
         assert!(titles.on_agent_title("s"));
         assert_eq!(titles.on_turn_end("s", true), None);
+    }
+
+    #[test]
+    fn only_a_saved_rename_stops_the_title_call() {
+        let titles = Titles::default();
+        titles.on_prompt("s", "fix it", || None);
+        assert!(!titles.agent_rename("s", || Ok(false)).unwrap(), "refused");
+        assert!(titles.agent_rename("s", || Err(anyhow!("disk"))).is_err());
+        assert!(titles.unless_agent_titled("s", || Ok(true)).unwrap(), "Patchbay's title is still used");
+        assert!(titles.agent_rename("s", || Ok(true)).unwrap());
+        assert!(!titles.unless_agent_titled("s", || panic!("written after the agent's title")).unwrap());
+    }
+
+    /// Neither side can get between the other's check and write, so the agent's title is always the last one.
+    #[test]
+    fn a_rename_and_a_title_call_do_not_interleave() {
+        use std::{sync::mpsc, time::Duration};
+        let wait = Duration::from_millis(300);
+        let titles = Titles::default();
+        // The title call has passed its check and is writing: the rename waits, then writes last.
+        std::thread::scope(|s| {
+            let (tx, rx) = mpsc::channel();
+            let t = &titles;
+            t.unless_agent_titled("a", || {
+                s.spawn(move || t.agent_rename("a", || Ok(tx.send(()).is_ok())));
+                assert!(rx.recv_timeout(wait).is_err(), "renamed between the call's check and its write");
+                Ok(true)
+            })
+            .unwrap();
+            rx.recv_timeout(Duration::from_secs(30)).expect("the rename goes on after it");
+        });
+        // The rename is writing: the title call waits for the flag, then writes nothing.
+        std::thread::scope(|s| {
+            let (tx, rx) = mpsc::channel();
+            let t = &titles;
+            t.agent_rename("b", || {
+                s.spawn(move || t.unless_agent_titled("b", || Ok(tx.send(()).is_ok())));
+                assert!(rx.recv_timeout(wait).is_err(), "written while the rename was being saved");
+                Ok(true)
+            })
+            .unwrap();
+            assert!(rx.recv_timeout(Duration::from_secs(30)).is_err(), "written after the rename");
+        });
     }
 
     #[test]

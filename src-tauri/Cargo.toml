@@ -1,6 +1,6 @@
 [package]
 name = "patchbay"
-version = "0.36.0"
+version = "0.37.0"
 # `tauri dev` runs `cargo run`, which can't choose between this and `patchbayd` on its own.
 default-run = "patchbay"
 edition = "2024"
@@ -149,11 +149,12 @@ tao = { version = "0.37", optional = true, default-features = false, features = 
 objc2 = "0.6"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 # Drive the artifact-share axum Router with in-process HTTP requests (`tower::ServiceExt::oneshot`).
 tower = { version = "0.5", features = ["util"] }
 # ChatGPT fence tests drive the real ChatgptClient against a 127.0.0.1 fixture (pb-20261121-04). Test builds only:
 # never add this feature to [dependencies] (a guard test in chatgpt_fence.rs fails if it appears outside here).
-patchbay-llm = { path = "../crates/patchbay-llm", features = ["test-origin"] }
+patchbay-llm = { path = "../crates/patchbay-llm", features = ["test-origin", "test-debug"] }
 
 [profile.dev.package."*"]
 opt-level = 1

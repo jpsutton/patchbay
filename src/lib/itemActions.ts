@@ -1,11 +1,12 @@
 // What you can do with a chat or Code session from its row: the desktop's right-click menu and
 // the phone's hold-to-open sheet share these lists.
 import type { ItemAction } from "../components/ItemMenu";
-import { isWeb } from "./platform";
+import { isRemoteApp, isWeb } from "./platform";
+import { offersSetRole } from "./roles";
 import { copyText } from "../components/CopyButton";
 import { api, errorText, type CodeSession, type Conversation } from "./ipc";
 import { restartTeamMember } from "./teamRoles";
-import { useStore } from "./store";
+import { hideNarrowSidebar, useStore } from "./store";
 import { REVEAL_COPIED_NOTICE } from "./revealNotice";
 
 /** Run an action, turning a failure into a toast. */
@@ -148,7 +149,7 @@ export function sessionActions(
     const openId = st().activeCodeSessionId;
     const canSplit = !archived && (st().panes.length > 0 || (openId != null && openId !== s.id));
     if (canSplit) {
-      actions.splice(1, 0, { label: "Open in split view", onSelect: () => st().openBeside(s.id) });
+      actions.splice(1, 0, { label: "Open in split view", onSelect: () => { st().openBeside(s.id); hideNarrowSidebar(); } });
     }
   }
   if (running) {
@@ -170,8 +171,7 @@ export function sessionActions(
   }
   actions.push({ label: archived ? "Restore from archive" : "Archive", onSelect: toggleSessionArchive(s) });
   actions.push({ label: "Session info…", onSelect: () => st().setSessionInfoId(s.id) });
-  // Desktop only, local sessions, not team seats (their role is the seat's) and not archived.
-  if (desktop && local && !teamRole && !archived) {
+  if (offersSetRole({ phone: isRemoteApp(), desktop, local, archived, teamRole, hostNode: s.hostNode, mesh: st().mesh })) {
     actions.push({ label: "Set role…", onSelect: () => st().setRoleSessionId(s.id) });
   }
   actions.push({

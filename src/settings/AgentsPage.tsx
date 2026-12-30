@@ -152,7 +152,7 @@ function UsageLimit({ agent }: { agent: string }) {
       {limit.enabled && (
         <Row
           label="Continue after reset"
-          hint="When the limit resets, tell each session it stopped to continue where it left off. Prompts that were queued in those sessions stay in their composers."
+          hint="When the limit resets, tell the sessions it stopped to continue, one after another, at most one per account each minute. Prompts that were queued in those sessions stay in their composers."
         >
           <Toggle
             label="Continue after reset"
@@ -184,7 +184,7 @@ function CursorUsageLimit() {
       {limit.enabled && (
         <Row
           label="Continue after reset"
-          hint="When the billing cycle resets, tell each Cursor session it stopped to continue where it left off."
+          hint="When the billing cycle resets, tell the Cursor sessions it stopped to continue, one after another, at most one each minute."
         >
           <Toggle
             label="Continue after reset"
@@ -880,7 +880,7 @@ export function AgentPage({ id, list }: { id: AgentId; list: AgentList }) {
       {a.id === "codex" && (
         <Row
           label="Ask questions in a card"
-          hint="Turns on Codex's experimental default_mode_request_user_input feature and tells Codex to ask with it, so its questions arrive as a question card. Without it Codex can ask in a way the ACP adapter drops, and you only see that it asked. Idle sessions restart to apply it; busy ones after their turn."
+          hint="Turns on Codex's experimental default_mode_request_user_input feature and tells Codex to ask with it, so its questions arrive as a question card. Without it Codex can ask while it keeps working; such a question shows as a note, and you answer it with a normal message. Idle sessions restart to apply it; busy ones after their turn."
         >
           <Toggle
             label="Ask questions in a card"

@@ -37,10 +37,8 @@ impl std::fmt::Debug for AntigravityAuth {
             .field("access_token", &"[REDACTED]")
             .field("refresh_token", &self.refresh_token.as_ref().map(|_| "[REDACTED]"))
             .field("access_expires_at", &self.access_expires_at)
-            .field("account_id", &self.account_id)
-            .field("email", &self.email)
             .field("client_version", &self.client_version)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -366,6 +364,11 @@ fn read_auth_source(source: AuthSource, home: &Path) -> Option<AntigravityAuth> 
 /// This can raise a modal SecurityAgent dialog. Only `resolve_auth` calls it from spawn_blocking,
 /// and only after both disk sources miss, under the per-home single-flight/backoff gate.
 fn read_keychain_auth() -> Option<AntigravityAuth> {
+    // No test run may touch the real keychain.
+    #[cfg(test)]
+    if !crate::test_support::real_home_requested() {
+        return None;
+    }
     let raw = keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).ok()?.get_password().ok()?;
     let value = if let Some(encoded) = raw.strip_prefix(KEYRING_B64_PREFIX) {
         let bytes = base64::engine::general_purpose::STANDARD.decode(encoded.trim()).ok()?;
@@ -411,10 +414,13 @@ fn read_oauth_creds(home: &Path) -> Option<AntigravityAuth> {
 
 /// A login's stand-in identity when no email is known: a short hash of the token, never any of its
 /// text (an id reaches plan reports and the mesh, and slicing token bytes can panic mid-character).
-fn token_id(access: &str) -> String {
+pub(crate) fn token_id(access: &str) -> String {
     use sha2::{Digest, Sha256};
-    format!("token:{}", &hex::encode(Sha256::digest(access.as_bytes()))[..12])
+    format!("token:{}", &hex::encode(Sha256::digest(access.as_bytes()))[..TOKEN_ID_HEX])
 }
+
+/// How many hex digits of the hash a [`token_id`] carries.
+pub(crate) const TOKEN_ID_HEX: usize = 12;
 
 fn auth_from_wrapped_token(value: &Value, email_hint: Option<String>, home: Option<&Path>) -> Option<AntigravityAuth> {
     let token = value.get("token").unwrap_or(value);

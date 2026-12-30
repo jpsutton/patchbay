@@ -23,6 +23,8 @@ mod prompts;
 mod reqlog;
 mod rpc;
 mod session;
+#[cfg(test)]
+mod stop_tests;
 mod store;
 mod subagent;
 #[cfg(test)]
@@ -36,8 +38,12 @@ pub mod preview;
 mod test_dir;
 pub mod proc;
 pub use agent::serve;
+pub use compact::{drop_media, evict_old_images, strip_reasoning};
 pub use history::{HistoryWindow, history_window};
 pub use store::sessions_dir;
-pub use tools::{LinkReader, OsLinks, foreign_location, foreign_target, foreign_target_with, live_database_refusal, resolve_for_open};
+#[cfg(windows)]
+pub use tools::{ambiguous_windows_name, ambiguous_windows_path};
+pub use tools::{AGENT_CONFIG, fold_name, same_name};
+pub use tools::{LinkReader, LiveDatabases, OsLinks, foreign_location, foreign_target, foreign_target_with, live_database_refusal, normalize_windows_path, resolve_for_open};
 pub use tools::web::{brave_search, web_search_spec};
 pub use host::{BearerSource, CHATGPT_OWN_TURNS_ONLY, CHATGPT_PLAN_LIMIT, Chatgpt, ClaudeConfig, DEFAULT_MAX_STEPS, Host, Limits, ModelClient, ModelInfo, Settings};

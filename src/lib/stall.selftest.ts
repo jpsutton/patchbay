@@ -10,6 +10,7 @@ function assert(ok: boolean, what: string) {
 
 const marked = { stalled: 600, other: 1 };
 assert(trackStall("stalled", marked) === marked, "the stalled event keeps its mark");
+assert(trackStall("limited", marked) === marked, "a usage limit keeps the stall mark");
 assert(trackStall("update", marked).stalled === null, "an update clears it");
 assert(trackStall("promptDone", marked).stalled === null, "the turn ending clears it");
 assert(trackStall("update", marked).other === 1, "the rest of the state is kept");

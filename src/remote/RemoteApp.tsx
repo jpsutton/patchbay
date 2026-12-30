@@ -9,6 +9,7 @@ import { PaneHost } from "../code/PaneHost";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ShareViewer } from "../components/ShareViewer";
 import { SessionInfoDialog } from "../code/SessionInfoDialog";
+import { SetRoleDialog } from "../code/SetRoleDialog";
 import { ActionSheet, useHold, type ItemAction } from "../components/ItemMenu";
 import { chatActions, promptRename } from "../lib/itemActions";
 import { NewSessionSheet } from "./NewSession";
@@ -592,6 +593,7 @@ function Main({
       )}
       <ConfirmDialog />
       <SessionInfoDialog />
+      <SetRoleDialog />
       {/* Phase 2: tapping a share link in chat opens the artifact in-app. */}
       <ShareViewer />
       {toast && (

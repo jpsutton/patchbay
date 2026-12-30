@@ -186,13 +186,20 @@ pub fn now() -> i64 {
 }
 
 /// One Claude account's latest limits and their history.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Account {
     pub latest: Option<PlanLimits>,
     pub history: Vec<Sample>,
     /// The organization's name, when known: names an account no provider here uses.
     pub name: Option<String>,
+}
+
+/// Without the name: a personal organization's holds the owner's email.
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Account").field("latest", &self.latest).field("history", &self.history).finish_non_exhaustive()
+    }
 }
 
 impl Account {
@@ -266,6 +273,11 @@ impl PlanGuard {
         self.accounts.lock().unwrap().get(account).cloned().unwrap_or_default()
     }
 
+    pub(crate) fn any_hit(&self, limit: &UsageLimit, now: i64) -> bool {
+        limit.enabled && self.accounts.lock().unwrap().values()
+            .any(|a| a.latest.as_ref().is_some_and(|report| report.hit(limit.percent, now).is_some()))
+    }
+
     pub fn hit(&self, account: &str, limit: &UsageLimit, now: i64) -> Option<Hit> {
         if !limit.enabled {
             return None;
@@ -300,16 +312,6 @@ impl PlanSessions {
         let any = !r.is_empty();
         r.clear();
         any
-    }
-
-    /// Take the sessions whose limit reset at or before `now`.
-    pub fn take_due(&self, now: i64) -> Vec<String> {
-        let mut r = self.resume.lock().unwrap();
-        let due: Vec<String> = r.iter().filter(|(_, at)| **at <= now).map(|(id, _)| id.clone()).collect();
-        for id in &due {
-            r.remove(id);
-        }
-        due
     }
 
     pub fn resumes(&self) -> BTreeMap<String, i64> {
@@ -348,6 +350,24 @@ mod tests {
         assert_eq!(l.seven_day.map(|w| w.resets_at), Some(90000));
         assert_eq!(l.overage_until, None);
         assert!(PlanLimits::from_update(&json!({ "used": 1, "size": 2 })).is_none());
+    }
+
+    /// A recorded update (made-up numbers) through the parser and the guard: the account the gauge, the
+    /// stored setting and the mesh get.
+    #[test]
+    fn a_recorded_update_gives_this_account() {
+        let mut l = PlanLimits::from_update(&update(0.19, 0.2, true)).unwrap();
+        assert!((now() - l.observed_at).abs() < 60);
+        l.observed_at = 1000;
+        let g = PlanGuard::default();
+        assert!(g.record("org", Some("Team".into()), l));
+        let five = json!({"utilization": 0.19, "resetsAt": 5000});
+        let seven = json!({"utilization": 0.2, "resetsAt": 90000});
+        assert_eq!(serde_json::to_value(g.accounts()).unwrap(), json!({"org": {
+            "latest": {"fiveHour": five, "sevenDay": seven, "overageUntil": 5000, "observedAt": 1000},
+            "history": [{"at": 1000, "fiveHour": five, "sevenDay": seven}],
+            "name": "Team"
+        }}));
     }
 
     #[test]
@@ -436,22 +456,6 @@ mod tests {
         assert!(!g.sessions.start_stopping("s1"));
         g.sessions.turn_ended("s1");
         assert!(g.sessions.start_stopping("s1"));
-    }
-
-    #[test]
-    fn resumes_come_due_at_their_reset() {
-        let sessions = PlanSessions::default();
-        sessions.schedule_resume("a", 1000);
-        sessions.schedule_resume("b", 2000);
-        sessions.schedule_resume("c", 3000);
-        assert!(sessions.take_due(999).is_empty());
-        assert_eq!(sessions.take_due(2000), ["a", "b"]);
-        assert!(sessions.take_due(2500).is_empty(), "taken once");
-        assert!(sessions.cancel_resume("c"));
-        assert!(!sessions.cancel_resume("c"));
-        sessions.schedule_resume("d", 4000);
-        assert!(sessions.clear_resumes());
-        assert!(sessions.resumes().is_empty());
     }
 
     #[test]

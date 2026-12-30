@@ -137,7 +137,9 @@ The class list and the examples are editable text; Patchbay only routes by class
 
 Templates may also set `allow_worker_commit` (off by default; built-ins never carry it). **In #449
 that opt-in does not auto-approve any worker git** — it only allows unattended read-only `ls` /
-`cat` inside the assigned worktree (clean-string tokenizer, paths inside the worktree). **C floor
+`cat` inside the assigned worktree (clean-string tokenizer, paths inside the worktree), and only for an
+agent whose adapter reports the folder each command runs in: Codex. Native workers, and any agent not
+known to report it, do not get it, and their worker-git prompt shows no folder. **C floor
 (product, pb-20261113-08):** Patchbay never auto-approves any worker git command (`add` / `commit`
 and read-only `status` / `diff` / `log`), for any agent kind. Add/commit prompt the human once per
 command (allow-once only — no "don't ask again" / `accept_execpolicy_amendment`). No setting may
@@ -281,7 +283,7 @@ Residuals (attackers):
   fact; attach/restore of an already-running session keeps the prior env and never gets git
   auto-approve. Mid-shell set is not under Patchbay control; kinds where the tool-shell persists
   `export` (or is unproven / whose recorded ACP `agentInfo.version` is not in the live-proven
-  set, currently 2.2.2) never get git auto-approve. **Live note (live22/live23):** `codex-acp`
+  set, currently 2.2.2 and so not the pinned 2.12.1) never get git auto-approve. **Live note (live22/live23):** `codex-acp`
   2.2.2 wraps each tool-shell execute in a fresh `/bin/zsh -lc …`, so a prior `export` cannot
   survive into a later execute even before any Patchbay scrub question (empty marker after a
   separate printf is evidence of non-persistence for that version). **#449:** worker git never
@@ -424,7 +426,7 @@ Members report progress with `item_note`; the coordinator keeps sole ownership o
   security review before it is built.
 - **Tool-call matching (`teams/allow.rs`).** Non-team Code sessions keep the fixed MCP server name
   `patchbay-agent-messaging`. **Team seats** (active membership at spawn — worker or coordinator)
-  get a per-session nonce `patchbay_team_<32 hex>` instead: Codex 2.2.2 drops ACP `mcpServers`
+  get a per-session nonce `patchbay_team_<32 hex>` instead: codex-acp (2.2.2 and 2.12.1) drops ACP `mcpServers`
   entries that collide with a same-named server in project/user `config.toml`, so a fixed name
   cannot win that race for seats that must auto-approve team tools. Every process spawn (including
   resume and relaunch after a crash) mints a **new** nonce and replaces the stored name. Auto-approve
@@ -470,6 +472,14 @@ Members report progress with `item_note`; the coordinator keeps sole ownership o
     under /tmp and $TMPDIR without asking; network stays off; anything else outside still asks."
   - **Mode.** The stricter of the seat's mode and the coordinator's current mode; always-approve is
     refused. Workers have `created_by` = the coordinator, so lowering the coordinator's mode lowers theirs.
+    Every running session below the coordinator is checked, also one whose saved mode was strict
+    already. A running Codex worker is told its new mode, and is stopped if it refuses or doesn't
+    answer within 10 seconds. OpenCode launched with allow rules (Approve all) is stopped, also when
+    its own mode is lowered; one that is still starting then doesn't start. Codex applies a mode from
+    its next turn: a turn already running isn't cancelled and ends in the sandbox it started with,
+    and a notice in the worker and in the session whose mode was changed says so. A Codex that
+    refuses its mode while starting doesn't start. A member's restart takes the strictest of the old
+    session's mode, as it is when the new one is created, and the coordinator's.
     A **current** active dispatched Codex worker whose effective mode is Auto launches in Codex
     `workspace-write` (network off; worktree plus `/tmp` and `$TMPDIR` writable) only when `cwd` is
     set and `codex_worker_workspace_write_blocked` is clear: a linked item worktree whose common git
@@ -477,7 +487,7 @@ Members report progress with `item_note`; the coordinator keeps sole ownership o
     `$TMPDIR`. Omitted cwd maps to `read-only` for the mode (consent gaps may still describe the
     allowed case). On Windows Auto→workspace-write always refuses until codex-acp sandboxing there
     is proven (`CODEX_WORKER_WINDOWS_READONLY_HINT`). **F1 (upstream limit):**
-    `@agentclientprotocol/codex-acp@2.2.2` hardcodes `excludeSlashTmp` / `excludeTmpdirEnvVar`
+    `@agentclientprotocol/codex-acp@2.12.1` (as 2.2.2 did) hardcodes `excludeSlashTmp` / `excludeTmpdirEnvVar`
     (`exclude_slash_tmp` / `exclude_tmpdir_env_var`) to false on every turn, so a `CODEX_CONFIG` /
     `[sandbox_workspace_write]` exclude cannot stick; Patchbay keeps
     `CODEX_WORKER_TEMP_EXCLUDES_CONFIRMED = false` until an adapter (or Patchbay) can confirm those
