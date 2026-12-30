@@ -55,7 +55,7 @@ import { chunkChars, phaseOf, type Phase } from "./workingStatus";
 import { mergeToolCall } from "./mergeToolCall";
 import { trackStall } from "./stall";
 import { adoptEarlier } from "./earlierHistory";
-import { mergeChat } from "./mergeChat";
+import { dropRewound, mergeChat, removedTurns, type Chat, type Rewind } from "./mergeChat";
 import { slimTranscript } from "./transcriptSlim";
 import { appendText } from "./streamText";
 import { readSteers } from "./readSteers";
@@ -131,7 +131,7 @@ export interface CodeState {
   busy: boolean;
   /**
    * This window's view may lack turns the saved transcript has: a save merges the two (see
-   * `saveMerged`) instead of replacing the saved one.
+   * `saveTranscript`) instead of replacing the saved one.
    */
   partial: boolean;
   /** The turns came from the session file on the host, so a loading agent's replay of it is skipped. */
@@ -350,46 +350,58 @@ const covers = (through: EventPoint | null | undefined, point: EventPoint | unde
   !!through && !!point && through.s === point.s && through.n >= point.n;
 
 /** Persist what the transcript shows, so the session renders before the agent replays it. */
-function saveTranscript(id: string, s: CodeState, reach: { stepPoint?: EventPoint } = { stepPoint }, rewound = false) {
+function saveTranscript(id: string, s: CodeState, reach: { stepPoint?: EventPoint } = { stepPoint }, kept = s.entries) {
   const { stepPoint } = reach;
+  // `kept`: the entries that stay when the user rewound the view.
+  const rewound = kept !== s.entries;
   // A view with a gap in it (events missed, the catch-up not in yet) is not saved: it would replace the
   // last whole transcript, and its reach, with one that lacks those events. Nor is one whose earlier turns
-  // still wait in `history`.
-  if (s.placeholder || s.windowed || s.history || gapped.has(id)) return;
-  if (s.partial) return saveMerged(id, s, s.entries, stepPoint);
-  if (s.entries.length === 0 && !rewound) return;
-  const { json, tooBig } = slimTranscript(s.entries, s.toolCalls, s.earlier ?? undefined, undefined, stepPoint);
-  if (tooBig) return saveFailed(id, "transcript still over the size limit after dropping every payload");
-  writeTranscript(id, json);
-}
-
-/**
- * Save a view that may lack turns the saved transcript has: the two become one, in storage and on
- * screen. `kept`: the view's entries that stay when the user rewound it.
- */
-function saveMerged(id: string, view: CodeState, kept: Entry[], stepPoint?: EventPoint) {
-  const isUser = (x: Entry) => x.kind === "user";
-  const removed = view.entries.slice(kept.length).filter(isUser).length;
+  // still wait in `history`, nor the newest page alone.
+  if ((!rewound && (s.windowed || s.entries.length === 0)) || s.placeholder || s.history || gapped.has(id)) return;
+  // What is stored is read first: another window may have rewound the chat, and a view that may lack
+  // saved turns becomes one with them.
   void loadTranscript(id).then((saved) => {
     const host = behind.get(id);
     // Not merged with the newest saved copy, a save would write over it.
-    if (saved.failed || (host && !covers(saved.through, host))) return;
+    if ((s.partial || s.windowed) && (saved.failed || (host && !covers(saved.through, host)))) return;
     // Only the newest page is shown, and nothing was saved: nothing to remove.
-    if (view.windowed && !saved.history) return;
+    if (s.windowed && !saved.history) return;
     behind.delete(id);
-    const all = mergeChat({ ...(saved.history ?? noTurns), earlier: saved.earlier }, view);
-    const users = all.entries.flatMap((x, i) => (isUser(x) ? [i] : []));
-    const entries = removed ? all.entries.slice(0, users.at(-removed)) : all.entries;
-    const next: CodeState = { ...view, entries, toolCalls: all.toolCalls, earlier: all.earlier ?? null, partial: false, windowed: false };
-    saveTranscript(id, next, { stepPoint }, removed > 0);
-    const cur = useStore.getState().code[id];
-    // Whole from here on, unless something came meanwhile: then the next save merges again.
-    if (cur?.partial && cur.entries === kept) {
-      useStore.setState((st) => ({
-        code: { ...st.code, [id]: { ...cur, entries, toolCalls: { ...next.toolCalls, ...cur.toolCalls }, earlier: next.earlier, partial: false } },
-      }));
+    const fresh = learnRewinds(id, saved.rewound);
+    let all: Chat = s;
+    if (s.partial || rewound) {
+      const { cut, ...merged } = mergeChat({ ...(saved.history ?? noTurns), earlier: saved.earlier }, s, kept.length);
+      all = rewound ? { ...merged, entries: merged.entries.slice(0, cut) } : merged;
+      if (rewound) learnRewinds(id, [{ at: Math.max(Date.now(), (rewinds.get(id)?.at(-1)?.at ?? 0) + 1), turns: removedTurns(merged, cut) }]);
     }
+    all = dropRewound(all, fresh);
+    const slim = slimTranscript(all.entries, all.toolCalls, all.earlier ?? undefined, undefined, stepPoint);
+    if (slim.tooBig) return saveFailed(id, "transcript still over the size limit after dropping every payload");
+    // Last: the host reads `through` at the start, and versions without this field pass over it.
+    const marks = rewinds.get(id);
+    const json = marks ? `${slim.json.slice(0, -1)},"rewound":${JSON.stringify(marks)}}` : slim.json;
+    writeTranscript(id, json);
+    const cur = useStore.getState().code[id];
+    if (!cur) return;
+    // Whole from here on, unless something came meanwhile: then the next save merges again. The session
+    // file's page stays as the file has it: a rewind counts its messages. What was rewound goes from any.
+    const whole = cur.entries === kept && !cur.windowed && !cur.fileHistory;
+    const shown = whole ? all : dropRewound(cur, fresh);
+    const history = cur.history && dropRewound(cur.history, fresh);
+    if (shown.entries === cur.entries && history === cur.history) return;
+    const next = { entries: shown.entries, toolCalls: { ...shown.toolCalls, ...cur.toolCalls }, earlier: shown.earlier ?? null, history, partial: cur.partial && !whole };
+    useStore.setState((st) => ({ code: { ...st.code, [id]: { ...cur, ...next } } }));
   });
+}
+
+/** The rewinds of each session this window knows of. */
+const rewinds = new Map<string, Rewind[]>();
+/** Take note of rewinds; returns the ones that are new here, whose turns this window may still show. */
+function learnRewinds(id: string, list: Rewind[]): Rewind[] {
+  const known = rewinds.get(id) ?? [];
+  const fresh = list.filter((x) => x.at > (known.at(-1)?.at ?? 0));
+  if (fresh.length) rewinds.set(id, [...known, ...fresh].slice(-20));
+  return fresh;
 }
 
 /** Saves per session, one after another: two writes in flight could land out of order and leave the older view. */
@@ -415,19 +427,19 @@ function writeTranscript(id: string, json: string) {
 }
 
 /** The saved transcript: the current agent's part (`history`) and earlier agents' (`earlier`). */
-async function loadTranscript(id: string): Promise<{ history: TranscriptPart | null; earlier: TranscriptPart | null; through: EventPoint | null; failed?: true }> {
+async function loadTranscript(id: string): Promise<{ history: TranscriptPart | null; earlier: TranscriptPart | null; through: EventPoint | null; rewound: Rewind[]; failed?: true }> {
   const part = (p?: Partial<TranscriptPart>): TranscriptPart | null =>
     p?.entries?.length ? { entries: p.entries, toolCalls: p.toolCalls ?? {} } : null;
   try {
     const raw = await api.getCodeTranscript(id);
-    if (raw === null) return { history: null, earlier: null, through: null };
-    const v = JSON.parse(raw) as Partial<TranscriptPart> & { earlier?: Partial<TranscriptPart>; through?: EventPoint };
+    if (raw === null) return { history: null, earlier: null, through: null, rewound: [] };
+    const v = JSON.parse(raw) as Partial<TranscriptPart> & { earlier?: Partial<TranscriptPart>; through?: EventPoint; rewound?: Rewind[] };
     if (!Array.isArray(v?.entries) || (v.earlier && !Array.isArray(v.earlier.entries))) {
-      return { history: null, earlier: null, through: null, failed: true };
+      return { history: null, earlier: null, through: null, rewound: [], failed: true };
     }
-    return { history: part(v), earlier: part(v.earlier), through: v.through ?? null };
+    return { history: part(v), earlier: part(v.earlier), through: v.through ?? null, rewound: v.rewound ?? [] };
   } catch {
-    return { history: null, earlier: null, through: null, failed: true };
+    return { history: null, earlier: null, through: null, rewound: [], failed: true };
   }
 }
 
@@ -889,6 +901,7 @@ function restoreSaved(id: string, loaded: boolean) {
     restoring.delete(id);
     const cur = useStore.getState().code[id];
     if (saved.failed || !cur?.placeholder) return;
+    const fresh = learnRewinds(id, saved.rewound);
     const restore = (view: CodeState): CodeState => {
       const earlier = adoptEarlier(view.earlier, saved.earlier);
       // The session file's page is the conversation: only what other agents said is missing.
@@ -902,7 +915,7 @@ function restoreSaved(id: string, loaded: boolean) {
         ours = true;
         return { ...x, promptId: undefined };
       });
-      return restoreWaiting({ ...view, entries, placeholder: false }, mergeParts(past, view.history), earlier, ours);
+      return restoreWaiting({ ...view, entries, placeholder: false }, mergeParts(past, view.history && dropRewound(view.history, fresh)), earlier, ours);
     };
     useStore.setState((st) => ({ code: { ...st.code, [id]: restore(cur) } }));
     if (read.finished && !covers(saved.through, read.stepPoint)) saveTranscript(id, restore(read.finished), read);
@@ -1562,9 +1575,7 @@ export const useStore = create<Store>((set, get) => ({
     const next = { ...s, entries: s.entries.slice(0, entryIndex), plan: null };
     set((st) => ({ code: { ...st.code, [id]: next } }));
     // Stored at once: what is still in the saved transcript comes back with the next start or reload.
-    const point = lastPoint.get(id);
-    if (!s.partial && !s.windowed) saveTranscript(id, next, { stepPoint: point }, true);
-    else if (!s.placeholder && !s.history && !gapped.has(id)) saveMerged(id, s, next.entries, point);
+    saveTranscript(id, s, { stepPoint: lastPoint.get(id) }, next.entries);
   },
 
   setMode: (mode) => set({ mode }),
@@ -1958,7 +1969,8 @@ export const useStore = create<Store>((set, get) => ({
     // The phone app's backend always asks for it.
     const attached = api.codeAttach(id, isRemoteApp() ? undefined : true, isRemoteApp() ? undefined : true);
     attached.catch(() => {});
-    const { history, earlier, through, failed } = await loadTranscript(id);
+    const { history, earlier, through, rewound, failed } = await loadTranscript(id);
+    learnRewinds(id, rewound);
     // Unread, the saved transcript is still to come: the view must not be saved over it.
     const placeholder = !!failed;
     let info;
@@ -1984,6 +1996,8 @@ export const useStore = create<Store>((set, get) => ({
           pagedFrom: page.start,
           promptBase: page.promptsBefore,
           windowed: page.start > 0,
+          // The file lacks what never reached the agent (a refused message, say).
+          partial: !!history,
         }
       : null;
     if (!info.running) {
@@ -2034,7 +2048,7 @@ export const useStore = create<Store>((set, get) => ({
           busy: info.busy,
           // The host's events continue from a saved transcript's reach: if the transcript loaded here is
           // another, this view may lack events between, and is merged with the saved one when saved.
-          partial: !!info.partial || placeholder || (!!info.through && !(through && through.s === info.through.s && through.n === info.through.n)),
+          partial: !!info.partial || placeholder || !!pagedView?.partial || (!!info.through && !(through && through.s === info.through.s && through.n === info.through.n)),
           turnStartedAt: info.busy ? Date.now() : null,
         },
       },

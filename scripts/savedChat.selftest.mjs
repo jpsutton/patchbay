@@ -17,7 +17,7 @@ globalThis.__savedChatTestApi = {
 };
 const FAKE = "\0saved-chat:ipc";
 const ipc = JSON.stringify(resolve(src, "lib/ipc.ts"));
-const server = await createServer({
+const makeServer = () => createServer({
   root, configFile: false, logLevel: "error",
   optimizeDeps: { noDiscovery: true, include: [] },
   server: { middlewareMode: true, ws: false },
@@ -34,6 +34,7 @@ const server = await createServer({
     },
   }],
 });
+const server = await makeServer();
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 const restarting = { type: "restarting" };
 const notice = { type: "notice", message: "Couldn't resume the agent's previous session." };
@@ -93,8 +94,14 @@ function assertPlacement(loaded, note) {
 }
 
 try {
-  const { useStore } = await server.ssrLoadModule("/src/lib/store.ts");
-  useStore.setState((st) => ({ prefs: { ...st.prefs, notifications: false } }));
+  /** A new window: the store with nothing remembered. */
+  const newWindow = async (from) => {
+    from.moduleGraph.invalidateAll();
+    const store = (await from.ssrLoadModule("/src/lib/store.ts")).useStore;
+    store.setState((x) => ({ prefs: { ...x.prefs, notifications: false } }));
+    return store;
+  };
+  let useStore = await newWindow(server);
   const st = () => useStore.getState();
   reset = () => useStore.setState({ code: {} });
   view = () => st().code.s;
@@ -706,6 +713,171 @@ try {
     st().truncateCode("s", 2);
     live(...secondTurn, restarting, starting, ready(true), readyStatus, ...thirdTurn);
   }, both(oldTexts, secondTexts, thirdTexts));
+  // Round 3. 3.1: what the agent replays of a message is not always what was typed. Patchbay's own
+  // agent: turn.rs `blocks_to_parts`, session.rs `entry_updates`. The slash form is Claude Code's.
+  const said = (text, reply, sent = {}) => [{ ...user(text), promptId: "p-" + text + reply, ...sent }, chunk(reply), done];
+  const file = '<file name="a.txt" type="text/plain">\nline one\n</file>';
+  const picture = [{ id: "i", sha256: "x", name: "p.png", mime: "image/png", kind: "image", size: 1, path: "/p.png" }];
+  const summary = "— Earlier conversation summarized —\nWe talked.";
+  const u = (text) => update("user_message_chunk", text);
+  for (const [name, events, again, want] of [
+    ["a mention", said("look at this", "seen"), [u("[Attached file: /x/b.ts]"), u("look at this"), chunk("seen")], ["look at this", "seen"]],
+    ["two mentions, one with brackets in its path", said("look at this", "seen"), [u("[Attached file: /x/[id].ts]"), u("[Attached file: /x/c.ts]"), u("look at this"), chunk("seen")], ["look at this", "seen"]],
+    ["a text attachment", said("read it", "done so"), [u(file), u("read it"), chunk("done so")], ["read it", "done so"]],
+    ["a mention, an attachment and no reply", said("read it", ""), [u("[Attached file: /x/b.ts]"), u(file), u("read it")], ["read it"]],
+    ["an attachment without a text", said("", "done so", { attachments: [{ ...picture[0], kind: "text", name: "a.txt" }] }), [u(file), chunk("done so")], ["", "done so"]],
+    ["a picture without a text", said("", "a cat", { attachments: picture }), [chunk("a cat")], ["", "a cat"]],
+    ["a slash command", said("/review the diff", "fine"), [u("<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>the diff</command-args>"), chunk("fine")], ["/review the diff", "fine"]],
+    ["a slash command without arguments", said("/review", "fine"), [u("<command-name>/review</command-name>"), chunk("fine")], ["/review", "fine"]],
+    ["two messages steered in together", [...said("first", "").slice(0, 1), ...said("second", "both")], [u("first"), u("second"), chunk("both")], ["first", "second", "both"]],
+    ["/compact", [user("/compact"), update("agent_thought_chunk", "Summarized the conversation to free up context.\n"), done], [chunk(summary)], ["/compact", summary]],
+  ]) {
+    await check(`3.1 ${name} is replayed`, async () => {
+      await open();
+      live(...events);
+      for (let i = 0; i < 3; i++) {
+        live(restarting, starting, ...replay, ...again, ready(true), readyStatus);
+        await settle();
+      }
+      live(...turn);
+    }, both(oldTexts, want, newTexts));
+  }
+
+  // 3.2 A session file's page that begins at the start of the conversation, without a message the host refused.
+  const refusedChat = { entries: [...old, { kind: "user", text: "not sent" }, { kind: "error", text: "Not sent. Limit" }], toolCalls: {} };
+  const whole = (events) => ({ ...page(events), start: 0, promptsBefore: 0 });
+  await check("3.2 a page from the start lacks a refused message", async () => {
+    running([ready(true)], { history: whole(replay) });
+    await open();
+    live(...turn);
+    await settle();
+    live(...secondTurn);
+  }, { saved: [...oldTexts, "not sent", ...newTexts, ...secondTexts] }, refusedChat);
+  await check("3.2 the same, opened while stopped and then started", async () => {
+    attachAnswer = { ...stopped, history: whole(replay) };
+    await open();
+    live(restarting, starting, ...replay, ready(true), readyStatus, ...turn);
+  }, both(oldTexts, ["not sent"], newTexts), refusedChat);
+  await check("3.2 rewind to the first message of such a page keeps what was never shown", async () => {
+    running([ready(true)], { history: whole(replay) });
+    await open();
+    st().truncateCode("s", 0);
+  }, { saved: ["not sent"] }, { entries: [...refusedChat.entries.slice(2), ...old], toolCalls: {} });
+
+  // 3.3 Two windows on one session: each has a store of its own, and both get every event.
+  const secondServer = await makeServer();
+  try {
+    let other;
+    const twoWindows = async () => {
+      useStore = await newWindow(server);
+      other = await newWindow(secondServer);
+    };
+    const all = async (...events) => {
+      live(...events);
+      await settle();
+      other.getState().applyCodeEvents("s", events);
+      await settle();
+    };
+    const otherView = () => texts(other.getState().code.s.entries);
+    const asked = [...old, { kind: "user", text: "remove me" }, { kind: "agent", text: "gone" }];
+    for (const [name, seed, first, how] of [
+      ["heard live", undefined, [user("remove me"), chunk("gone"), done], "opened"],
+      ["loaded without prompt ids", { entries: asked, toolCalls: {} }, [], "opened"],
+      ["heard after a restart, never opened", undefined, [restarting, starting, ready(true), readyStatus, user("remove me"), chunk("gone"), done], "unopened"],
+    ]) {
+      await check(`3.3 rewound turns do not come back from a second window (${name})`, async () => {
+        await twoWindows();
+        await open();
+        if (how === "opened") await other.getState().attachAgent("s");
+        await all(...first);
+        assert.deepEqual(inStore(), texts(asked), "both have the turn");
+        st().truncateCode("s", 2);
+        await settle();
+        assert(Array.isArray(JSON.parse(stored).rewound), "the rewind is noted");
+        await all(...turn);
+        assert.deepEqual(inStore(), [...oldTexts, ...newTexts], "after the resend");
+        assert.deepEqual(otherView(), [...oldTexts, ...newTexts], "in the second window");
+        await all(restarting, starting, ...replayOf(...oldTexts, ...newTexts), ready(true), readyStatus);
+        await all(...secondTurn);
+        assert.deepEqual(otherView(), [...oldTexts, ...newTexts, ...secondTexts], "in the second window, after a restart");
+        await reload(stopped);
+      }, both(oldTexts, newTexts, secondTexts), seed);
+    }
+    for (const how of ["the next message", "a restart"]) {
+      await check(`3.3 ${how} arrives before the second window has read of the rewind`, async () => {
+        await twoWindows();
+        await open();
+        await other.getState().attachAgent("s");
+        st().truncateCode("s", 2);
+        await settle();
+        const later = how === "a restart" ? [restarting, starting, ...replayOf(...oldTexts, ...newTexts), ready(true), readyStatus, secondTurn[0]] : [secondTurn[0]];
+        await all(...turn, ...later);
+        await all(...secondTurn.slice(1));
+        assert.deepEqual(otherView(), [...oldTexts, ...newTexts, ...secondTexts], "in the second window");
+        await reload(stopped);
+      }, both(oldTexts, newTexts, secondTexts), { entries: asked, toolCalls: {} });
+      await check(`3.3 ${how} not complete yet when the second window reads of the rewind`, async () => {
+        await twoWindows();
+        await open();
+        await other.getState().attachAgent("s");
+        st().truncateCode("s", 2);
+        await settle();
+        await all(...turn, ...(how === "a restart" ? [restarting] : [secondTurn[0]]));
+        await all(...(how === "a restart" ? [starting, ready(true), readyStatus, secondTurn[0]] : []), ...secondTurn.slice(1));
+        await reload(stopped);
+      }, both(oldTexts, newTexts, secondTexts), { entries: asked, toolCalls: {} });
+    }
+    await check("3.3 the same words said again after a rewind stay", async () => {
+      await twoWindows();
+      await open();
+      await other.getState().attachAgent("s");
+      st().truncateCode("s", 2);
+      await settle();
+      await all({ ...user("remove me"), promptId: "again" }, chunk("gone"), done);
+      await all(...turn);
+      await reload(stopped);
+    }, both(oldTexts, ["remove me", "gone"], newTexts), { entries: asked, toolCalls: {} });
+    await check("3.3 the same words said before the rewound turn stay", async () => {
+      await twoWindows();
+      await open();
+      await other.getState().attachAgent("s");
+      st().truncateCode("s", 4);
+      await settle();
+      await all(...turn);
+    }, both(["remove me", "gone"], oldTexts, newTexts), { entries: [...asked.slice(2), ...asked], toolCalls: {} });
+  } finally {
+    await secondServer.close();
+  }
+
+  await check("3.3 the host still finds how far a marked transcript goes", async () => {
+    await open();
+    st().truncateCode("s", 0);
+    turnAt(turn, 7);
+    await settle();
+    // `saved_through` in crates/patchbay-mesh/src/remote.rs reads this from the start.
+    assert(stored.startsWith('{"v":1,"through":{"s":"test-stream","n":7}'), stored.slice(0, 80));
+    assert(JSON.parse(stored).rewound.length > 0);
+  }, both(newTexts));
+
+  // 3.4 The rewound turn is found by what it is, not by counting from the end.
+  await check("3.4 rewind in a partial view while storage has a turn more", async () => {
+    const [a, b, c, d] = ["A", "B", "C", "D"].map((x) => [{ kind: "user", text: `q${x}`, promptId: x }, { kind: "agent", text: `a${x}` }]);
+    stored = JSON.stringify({ entries: [...a, ...b, ...c], toolCalls: {} });
+    running([ready(true)], { partial: true });
+    await open();
+    stored = JSON.stringify({ entries: [...a, ...b, ...c, ...d], toolCalls: {} });
+    st().truncateCode("s", 4);
+  }, both(["qA", "aA", "qB", "aB"]));
+
+  await check("a turn of calls only, numbered anew by every replay", async () => {
+    const call = (id) => ({ type: "update", update: { sessionUpdate: "tool_call", toolCallId: id, title: "ls", status: "completed", kind: "execute" } });
+    await open();
+    live(user("list"), call("live"), done);
+    for (let i = 0; i < 5; i++) live(restarting, starting, ...replay, u("list"), call(`r${i}`), ready(true), readyStatus);
+    live(...turn);
+    await settle();
+    assert.equal(view().entries.filter((x) => x.kind === "tool").length, 1);
+  }, both(oldTexts, ["list"], newTexts));
 } finally {
   await server.close();
 }
