@@ -35,12 +35,18 @@ fn kind_of(input: &Value) -> Kind {
 async fn conclude(parent: &Arc<Session>, agent: &Arc<SubAgent>, result: Result<String, String>) -> (Status, String) {
     let worktree = agent.worktree.lock().unwrap().take();
     let note = match worktree {
-        // A task of its own: a stopped tool call drops this future at its first wait.
+        // A task of its own: a stopped tool call drops this future at its first wait. So the task
+        // also sets the status, once the folder is closed: only then may a new run start.
         Some(w) => {
-            let child = agent.child.clone();
+            agent.closing.store(true, Ordering::SeqCst);
+            let shells = agent.child.shells.clone();
+            let (weak, status) = (Arc::downgrade(agent), ended(&result));
             let closed = tokio::spawn(async move {
-                stop_command(&child).await;
-                close_worktree(Some(w)).await
+                let note = close_worktree(&shells, Some(w)).await;
+                if let Some(agent) = weak.upgrade() {
+                    *agent.status.lock().unwrap() = status;
+                }
+                note
             });
             closed.await.ok().flatten()
         }
@@ -49,24 +55,39 @@ async fn conclude(parent: &Arc<Session>, agent: &Arc<SubAgent>, result: Result<S
     report(parent, agent, result, note)
 }
 
-/// End the command a stopped or crashed run left behind, before its worktree is closed.
-async fn stop_command(child: &Session) {
-    if let Err(error) = child.shells.stop_foreground().await {
+/// End the command a stopped or crashed run left behind, then finish with the agent's worktree, if
+/// it has one; returns what to tell the main agent about it.
+async fn close_worktree(shells: &shell::Registry, worktree: Option<subagent::Worktree>) -> Option<String> {
+    let stopped = shells.stop_foreground().await;
+    if let Err(error) = &stopped {
         tracing::warn!("a command of a subagent did not stop: {error:#}");
     }
-}
-
-/// Finish with an agent's worktree, if it has one; returns what to tell the main agent about it.
-async fn close_worktree(worktree: Option<subagent::Worktree>) -> Option<String> {
     let w = worktree?;
+    if stopped.is_err() {
+        tracing::warn!(path = %w.path.display(), "kept a subagent's worktree: its command may still be writing there");
+        return Some(format!(
+            "Its git worktree was kept, because a command it started may still be running there: {} (branch {}).",
+            w.path.display(),
+            w.branch
+        ));
+    }
     tokio::task::spawn_blocking(move || subagent::finish_worktree(&w)).await.ok().flatten()
 }
 
+/// The status a run's result leaves its agent in.
+fn ended(result: &Result<String, String>) -> Status {
+    match result {
+        Ok(_) => Status::Done,
+        Err(e) if e == "stopped" => Status::Stopped,
+        Err(e) => Status::Failed(e.clone()),
+    }
+}
+
 fn report(parent: &Session, agent: &SubAgent, result: Result<String, String>, worktree_note: Option<String>) -> (Status, String) {
-    let (status, mut text) = match result {
-        Ok(t) => (Status::Done, t),
-        Err(e) if e == "stopped" => (Status::Stopped, "The subagent was stopped before it finished.".to_owned()),
-        Err(e) => (Status::Failed(e.clone()), e),
+    let status = ended(&result);
+    let mut text = match result {
+        Err(_) if status == Status::Stopped => "The subagent was stopped before it finished.".to_owned(),
+        Ok(t) | Err(t) => t,
     };
     if let Some(note) = worktree_note {
         text.push_str(&format!("\n\n{note}"));
@@ -118,6 +139,8 @@ fn spawn_background(parent: Arc<Session>, agent: Arc<SubAgent>, call: &Cancellat
         run.abort();
     }
     let worktree = agent.worktree.lock().unwrap().clone();
+    // Held apart from the agent, which may be gone when its command has to be stopped.
+    let shells = agent.child.shells.clone();
     let (parent, agent) = (Arc::downgrade(&parent), Arc::downgrade(&agent));
     tokio::spawn(async move {
         let result = match run.await {
@@ -130,9 +153,8 @@ fn spawn_background(parent: Arc<Session>, agent: Arc<SubAgent>, call: &Cancellat
         if let Some(agent) = agent.upgrade() {
             *agent.run.lock().unwrap() = None;
             *agent.worktree.lock().unwrap() = None;
-            stop_command(&agent.child).await;
         }
-        let note = close_worktree(worktree).await;
+        let note = close_worktree(&shells, worktree).await;
         // The session may be gone by now: then nobody is left to read the report.
         let (Some(parent), Some(agent)) = (parent.upgrade(), agent.upgrade()) else { return };
         let (status, text) = report(&parent, &agent, result, note);
@@ -347,6 +369,7 @@ do with one Grep or Read."
             cancel: std::sync::Mutex::new(CancellationToken::new()),
             worktree: std::sync::Mutex::new(worktree),
             background: Default::default(),
+            closing: Default::default(),
             run: Default::default(),
         });
         parent.agents.add(agent.clone());
@@ -413,6 +436,10 @@ whole history and the message as its next instruction, and its new report comes 
             return ToolOutput::error(format!("No subagent {to}. Start one with Task."));
         };
         if *agent.status.lock().unwrap() == Status::Running {
+            // Its run is over, so nothing would read the message.
+            if agent.closing.load(Ordering::SeqCst) {
+                return ToolOutput::error(format!("{to} has ended and its worktree is still being closed; send the message again in a moment."));
+            }
             agent.inbox.lock().unwrap().push(message.to_owned());
             return ToolOutput::text(format!("Message queued for {to}; it reads it before its next step."));
         }
@@ -420,6 +447,7 @@ whole history and the message as its next instruction, and its new report comes 
         agent.child.answer_open_calls().await;
         agent.child.record(Message::user(message)).await;
         agent.child.live.set("continuing");
+        agent.closing.store(false, Ordering::SeqCst);
         *agent.status.lock().unwrap() = Status::Running;
         *agent.cancel.lock().unwrap() = CancellationToken::new();
         if bool_arg(&input, "run_in_background") {
@@ -568,6 +596,7 @@ mod tests {
             cancel: Default::default(),
             worktree: std::sync::Mutex::new(worktree),
             background: Default::default(),
+            closing: Default::default(),
             run: Default::default(),
         });
         parent.agents.add(agent.clone());
@@ -659,5 +688,106 @@ mod tests {
             .expect("the untouched worktree must still be removed");
             assert_eq!(std::fs::read_to_string(&status_path).unwrap(), "next", "an ended session must leave the file alone");
         });
+    }
+
+    /// A fresh repository under `base` and a subagent's worktree of it.
+    fn repo_worktree(base: &Path) -> (subagent::Worktree, PathBuf) {
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [&["init", "-q", "-b", "main"][..], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]] {
+            assert!(crate::proc::git_command().arg("-C").arg(&repo).args(args).status().unwrap().success());
+        }
+        subagent::create_worktree(&repo, &base.join("data"), "agent_1").unwrap()
+    }
+
+    async fn gone(dir: &Path) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while dir.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the untouched worktree must be removed");
+    }
+
+    /// Stopping one Task call drops it while its worktree is being closed. The subagent must still
+    /// end up stopped, and take messages again, but not before the folder is closed.
+    #[test]
+    fn a_call_stopped_while_its_worktree_closes_leaves_the_subagent_stopped() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap();
+        let base = TestDir::new("stop-call");
+        let (worktree, dir) = repo_worktree(&base);
+        rt.block_on(async {
+            // Holds the only blocking thread, so the close cannot finish until `go` is dropped.
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            tokio::task::spawn_blocking(move || {
+                let _ = wait.recv();
+            });
+            let (parent, agent) = stuck_subagent(&base, Some(worktree)).await;
+            let call = CancellationToken::new();
+            call.cancel();
+            // As `turn.rs` does it: the tool is polled once more, then dropped.
+            tokio::select! {
+                biased;
+                _ = conclude(&parent, &agent, Err("stopped".into())) => panic!("the close is held open"),
+                _ = call.cancelled() => {}
+            }
+            let ctx = ToolCtx { session: parent.clone(), call_id: "c1".into(), cancel: CancellationToken::new() };
+            let message = json!({"to": "agent_1", "message": "carry on", "run_in_background": true});
+            let early = SendMessage.run(message.clone(), &ctx).await;
+            let started_early = agent.run.lock().unwrap().is_some();
+            let queued_early = !agent.inbox.lock().unwrap().is_empty();
+            assert!(dir.exists(), "the close is still held open");
+            drop(go);
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while *agent.status.lock().unwrap() == Status::Running {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the stopped subagent still counts as running");
+            assert_eq!(*agent.status.lock().unwrap(), Status::Stopped);
+            assert!(!dir.exists(), "the folder is closed before the subagent takes a new run");
+            assert!(!started_early, "a run started in a folder that was being closed");
+            assert!(early.is_error && !queued_early, "a message nobody will read was queued: {}", early.text_of());
+
+            let later = SendMessage.run(message, &ctx).await;
+            assert!(!later.is_error, "{}", later.text_of());
+            assert!(agent.run.lock().unwrap().is_some() && agent.inbox.lock().unwrap().is_empty(), "the message starts a new run");
+            parent.agents.stop_background();
+        });
+    }
+
+    /// The command of a stopped run is ended before its worktree is closed, also when the session
+    /// and the subagent are gone by then.
+    #[tokio::test]
+    async fn a_command_is_stopped_before_the_worktree_closes_when_the_subagent_is_gone() {
+        let base = TestDir::new("stop-gone");
+        let (worktree, dir) = repo_worktree(&base);
+        let (parent, agent) = stuck_subagent(&base, Some(worktree)).await;
+        let (kill, end) = agent.child.shells.add_held_foreground();
+        spawn_background(parent.clone(), agent.clone(), &CancellationToken::new());
+        parent.agents.stop_background();
+        let weak = Arc::downgrade(&agent);
+        drop((parent, agent));
+        tokio::time::timeout(Duration::from_secs(3), kill.cancelled()).await.expect("the command was never told to stop");
+        assert!(weak.upgrade().is_none(), "the test needs the subagent gone");
+        assert!(dir.exists(), "the worktree was closed under a running command");
+        end.send(Some(-1)).unwrap();
+        gone(&dir).await;
+    }
+
+    /// A command that may still be writing keeps its folder.
+    #[tokio::test]
+    async fn a_worktree_is_kept_when_its_command_may_still_run() {
+        let base = TestDir::new("stop-unconfirmed-worktree");
+        let (worktree, dir) = repo_worktree(&base);
+        let path = worktree.path.display().to_string();
+        let (parent, agent) = stuck_subagent(&base, Some(worktree)).await;
+        agent.child.shells.add_unconfirmed_foreground();
+        let (status, text) = conclude(&parent, &agent, Err("stopped".into())).await;
+        assert_eq!(status, Status::Stopped);
+        assert!(dir.exists(), "the worktree was removed under a command that may still run");
+        assert!(text.starts_with("The subagent was stopped before it finished.") && text.contains(&path), "{text}");
     }
 }
