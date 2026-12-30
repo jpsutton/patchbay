@@ -1287,19 +1287,17 @@ pub(crate) async fn launch_run_session(
             tracing::error!("scheduled run {run_id}: {err:#}");
             return;
         }
-        match st.db.get_code_session(sid) {
-            Ok(Some(session)) if session.archived_at.is_none() => discard(st, sid),
-            Ok(_) => {}
-            Err(err) => tracing::error!("scheduled run {run_id}: could not read session {sid}: {err:#}"),
-        }
+        discard(st, sid);
     }
 }
 
-/// Remove a session a run created and could not use.
+/// Remove a session a run created and could not use, unless it is archived by then.
 fn discard(state: &crate::AppState, session_id: &str) {
     let (st, id) = (state.clone(), session_id.to_owned());
     crate::api::spawn(async move {
-        let _ = crate::delete_code_session(&st, id).await;
+        if let Err(e) = crate::delete_code_session_as(&st, id.clone(), true).await {
+            tracing::error!("scheduled session {id}: could not discard it: {}", e.0);
+        }
     });
 }
 
@@ -1473,6 +1471,27 @@ mod tests {
             )
             .await;
         }
+
+        /// Make every read of a run fail until `show_runs`.
+        fn hide_runs(&self) {
+            self.state.db.with_conn(|c| c.execute_batch("ALTER TABLE scheduled_runs RENAME TO hidden_runs")).unwrap();
+        }
+
+        fn show_runs(&self) {
+            self.state.db.with_conn(|c| c.execute_batch("ALTER TABLE hidden_runs RENAME TO scheduled_runs")).unwrap();
+        }
+
+        /// Whether the session is deleted within 3 seconds: a discard runs on the app runtime, after the launch
+        /// returns, and may first wait a second for the agent's queue.
+        async fn discarded(&self) -> bool {
+            tokio::time::timeout(Wait::from_secs(3), async {
+                while self.state.db.get_code_session(&self.sid).unwrap().is_some() {
+                    tokio::time::sleep(Wait::from_millis(25)).await;
+                }
+            })
+            .await
+            .is_ok()
+        }
     }
 
     impl Drop for LaunchFixture {
@@ -1575,6 +1594,156 @@ mod tests {
         drop(admitted);
         assert_eq!(takeover.await.unwrap().as_deref(), Some(sid.as_str()));
         tokio::time::timeout(Wait::from_secs(5), launch).await.unwrap();
+        assert!(was_taken_over(&state.db, sid));
+    }
+
+    #[tokio::test]
+    async fn scheduled_launch_of_a_closed_run_keeps_the_archived_session() {
+        let fixture = LaunchFixture::new();
+        test_close_run(&fixture.state.db, &fixture.sid);
+        crate::archive_code_session(&fixture.state, &fixture.sid, true).await.unwrap();
+        fixture.launch().await;
+        assert!(!fixture.discarded().await, "the launch discarded the archived session");
+    }
+
+    #[tokio::test]
+    async fn scheduled_launch_closed_during_start_keeps_the_archived_session() {
+        let fixture = LaunchFixture::new();
+        let (tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+        *fixture.state.code.test_started.lock().unwrap() = Some(tx);
+        let (db, sid) = (fixture.state.db.clone(), fixture.sid.clone());
+        *fixture.state.code.before_second_gate.lock().unwrap() = Some(Box::new(move || {
+            test_close_run(&db, &sid);
+            db.set_code_session_archived(&sid, true).unwrap();
+        }));
+        tokio::time::timeout(Wait::from_secs(5), fixture.launch()).await.unwrap();
+        let (_, mut agent) = started.try_recv().expect("the start registered an agent");
+        assert!(!fixture.discarded().await, "the launch discarded the archived session");
+        assert!(
+            matches!(agent.try_recv(), Ok(crate::code::acp::AgentCmd::Shutdown)),
+            "the closed run's agent is still stopped"
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduled_discard_keeps_a_session_archived_just_before_the_delete() {
+        let fixture = LaunchFixture::new();
+        test_close_run(&fixture.state.db, &fixture.sid);
+        let (reached, release) = crate::hold_next_in("discard", &fixture.state.data_dir);
+        fixture.launch().await;
+        tokio::time::timeout(Wait::from_secs(5), reached.notified()).await.unwrap();
+        crate::archive_code_session(&fixture.state, &fixture.sid, true).await.unwrap();
+        release.notify_one();
+        assert!(!fixture.discarded().await, "the discard deleted a session archived after its check");
+    }
+
+    #[tokio::test]
+    async fn scheduled_launch_retries_the_second_read_and_sends_one_prompt() {
+        use std::future::Future;
+
+        use crate::code::acp::{AgentCmd, Delivery};
+
+        /// Says when the launch, polled by hand, can go on.
+        struct Woken(tokio::sync::Notify);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.notify_one();
+            }
+        }
+
+        let fixture = LaunchFixture::new();
+        let db = &fixture.state.db;
+        let (tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+        *fixture.state.code.test_started.lock().unwrap() = Some(tx);
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        *fixture.state.code.before_second_gate.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = released.recv();
+        }));
+        let mut launch = std::pin::pin!(fixture.launch());
+        tokio::select! {
+            _ = &mut launch => panic!("the launch ended while its agent was starting"),
+            r = tokio::time::timeout(Wait::from_secs(5), entered) => r.unwrap().unwrap(),
+        }
+        // The first read passed. Hide the table for the second, which follows in the poll after the start ends.
+        fixture.hide_runs();
+        let start_ended = Arc::new(Woken(tokio::sync::Notify::new()));
+        let waker = std::task::Waker::from(start_ended.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(launch.as_mut().poll(&mut cx).is_pending());
+        release.send(()).unwrap();
+        tokio::time::timeout(Wait::from_secs(5), start_ended.0.notified()).await.unwrap();
+        let second_read = launch.as_mut().poll(&mut cx);
+        fixture.show_runs();
+        assert!(second_read.is_pending(), "the failed second read must leave the launch pending");
+        let (_, mut agent) = started.try_recv().expect("the start registered an agent");
+        assert!(agent.try_recv().is_err(), "nothing is sent before the run is read again");
+
+        tokio::time::timeout(Wait::from_secs(5), async {
+            tokio::join!(launch, async {
+                let Some(AgentCmd::Prompt { msg, reply: Some(reply), .. }) = agent.recv().await else {
+                    panic!("expected the scheduled prompt");
+                };
+                assert_eq!(msg.text, "Check the example project.");
+                reply.send(Ok(Delivery::Sent)).unwrap();
+            })
+        })
+        .await
+        .expect("the launch sends its prompt after the read recovers");
+        assert!(matches!(
+            agent.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(test_run_state(db, &fixture.sid), "running");
+    }
+
+    #[tokio::test]
+    async fn scheduled_launch_retries_the_cleanup_read_with_admission_free_between_tries() {
+        let fixture = LaunchFixture::new();
+        let state = &fixture.state;
+        let sid = &fixture.sid;
+        let (reached, release) = crate::hold_next_in("start", &state.data_dir);
+        // A session being moved refuses the start.
+        let _moving = state.code.begin_packaging(sid).unwrap();
+        let mut launch = std::pin::pin!(fixture.launch());
+        assert!(futures::poll!(launch.as_mut()).is_pending());
+        tokio::time::timeout(Wait::from_secs(5), reached.notified()).await.unwrap();
+        fixture.hide_runs();
+        release.notify_one();
+        let first_try = futures::poll!(launch.as_mut());
+        let admission_free = crate::chatgpt_fence::try_admission(sid).is_ok();
+        fixture.show_runs();
+        assert!(first_try.is_pending(), "the failed cleanup read must leave the launch pending");
+        assert!(admission_free, "the pause between two tries must not hold admission");
+
+        tokio::time::timeout(Wait::from_secs(5), launch).await.unwrap();
+        assert_eq!(test_run_state(&state.db, sid), "failed");
+        assert!(test_run_reason(&state.db, sid).unwrap().contains("being moved"));
+        assert!(fixture.discarded().await, "a failed launch still discards a session nobody archived");
+    }
+
+    #[tokio::test]
+    async fn scheduled_launch_leaves_everything_alone_after_a_third_failed_cleanup_read() {
+        let fixture = LaunchFixture::new();
+        let state = &fixture.state;
+        let sid = &fixture.sid;
+        let (reached, release) = crate::hold_next_in("start", &state.data_dir);
+        let _moving = state.code.begin_packaging(sid).unwrap();
+        let mut launch = std::pin::pin!(fixture.launch());
+        assert!(futures::poll!(launch.as_mut()).is_pending());
+        tokio::time::timeout(Wait::from_secs(5), reached.notified()).await.unwrap();
+        fixture.hide_runs();
+        release.notify_one();
+        tokio::time::timeout(Wait::from_secs(5), launch).await.expect("the launch gives up");
+        fixture.show_runs();
+
+        assert_eq!(test_run_state(&state.db, sid), "running");
+        assert_eq!(test_run_reason(&state.db, sid), None);
+        assert!(!stopping().contains_key(sid), "nothing was stopped");
+        assert!(crate::chatgpt_fence::try_admission(sid).is_ok(), "admission is released");
+        assert!(!fixture.discarded().await, "the session is kept");
+        assert_eq!(take_over(state, sid).await.unwrap().as_deref(), Some(sid.as_str()));
         assert!(was_taken_over(&state.db, sid));
     }
 
