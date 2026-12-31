@@ -11,6 +11,7 @@ Usage: patchbayd [options]
        patchbayd token [--rotate] [options]
        patchbayd agents [options]
        patchbayd mesh <status|create|join|approve|reject|leave> [options]
+       patchbayd service <install|uninstall|start|stop|restart|status|run> [options]
 
 Runs Patchbay headless: chats, Code sessions and the mesh, without a window.
 
@@ -19,6 +20,7 @@ Options:
   --listen <addr>    Web UI address (default: 127.0.0.1:4420)
   --ui-dir <dir>     Built frontend to serve (default: found next to the binary)
   --no-web           Don't serve the web UI
+  --start             With `service install`: start the service once installed
   -V, --version      Show the version
   -h, --help         Show this help
 
@@ -27,6 +29,7 @@ Commands:
   token --rotate     Replace the token (open tabs must sign in again)
   agents             Show the subagents of Patchbay's agent sessions: state, idle time, what each is doing
   mesh               Manage this node's mesh membership through the running daemon (see below)
+  service            Install and control patchbayd as a Windows service (see below)
 
 Mesh commands (the daemon must be running):
   mesh status                       Mesh membership, members and requests waiting for approval
@@ -37,6 +40,17 @@ Mesh commands (the daemon must be running):
   mesh leave                        Leave the mesh
   The passphrase of create and join comes from PATCHBAY_MESH_PASSPHRASE, or from the first line
   of stdin with --passphrase-stdin.
+
+Windows service commands (in an Administrator terminal; status works for any user):
+  service install [options] [--start] Register patchbayd as an automatic Windows service, saving
+                                       --data-dir, --listen, --ui-dir and --no-web in it
+  service uninstall                  Stop and remove the service (its data folder is kept)
+  service start                      Start the service and wait until it runs
+  service stop                       Stop the service and wait until it stops
+  service restart                    Stop the service if needed, then start it
+  service status                     Show its state, start type, account and command line
+  service run                        Run under the Windows service manager (the service runs this)
+  The service's log is <data folder>\\logs\\patchbayd.log.
 
 Environment:
   PATCHBAY_LOG       Log filter (default: info)
@@ -53,6 +67,10 @@ struct Args {
     agents: bool,
     /// Words after `mesh`: the subcommand, then its arguments.
     mesh: Option<Vec<String>>,
+    /// Words after `service`: the subcommand.
+    service: Option<Vec<String>>,
+    /// `service install`: start the service once installed.
+    start: bool,
     name: Option<String>,
     passphrase_stdin: bool,
 }
@@ -71,9 +89,12 @@ fn parse_args() -> Result<Args> {
             "token" => a.token = true,
             "agents" => a.agents = true,
             "mesh" if a.mesh.is_none() => a.mesh = Some(Vec::new()),
+            "service" if a.service.is_none() => a.service = Some(Vec::new()),
+            "--start" => a.start = true,
             "--name" => a.name = Some(value("--name")?),
             "--passphrase-stdin" => a.passphrase_stdin = true,
             word if a.mesh.is_some() && !word.starts_with('-') => a.mesh.as_mut().unwrap().push(word.to_owned()),
+            word if a.service.is_some() && !word.starts_with('-') => a.service.as_mut().unwrap().push(word.to_owned()),
             "-h" | "--help" => {
                 print!("{USAGE}");
                 std::process::exit(0);
@@ -90,6 +111,13 @@ fn parse_args() -> Result<Args> {
     }
     if a.mesh.is_none() && (a.name.is_some() || a.passphrase_stdin) {
         bail!("--name and --passphrase-stdin go with the mesh command");
+    }
+    let service_sub = a.service.as_ref().and_then(|w| w.first()).map(String::as_str);
+    if a.start && service_sub != Some("install") {
+        bail!("--start goes with the service install command");
+    }
+    if a.service.is_some() && (a.token || a.agents || a.mesh.is_some()) {
+        bail!("the service command can't be combined with another command");
     }
     Ok(a)
 }
@@ -314,13 +342,97 @@ fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--agent-messaging-mcp") {
         return patchbay_lib::agent_messaging::run_stdio();
     }
-    let args = parse_args()?;
+    let mut args = parse_args()?;
+    if let Some(words) = args.service.take() {
+        return service_cli(&words, args);
+    }
     let data_dir = match args.data_dir.clone() {
         Some(d) => d,
         None => patchbay_lib::default_data_dir()?,
     };
-    let listen = args.listen.clone().unwrap_or_else(|| "127.0.0.1:4420".into());
+    run_daemon(args, data_dir, false)
+}
 
+fn no_service_args(words: &[String]) -> Result<()> {
+    match words.get(1) {
+        Some(w) => bail!("unexpected argument {w}\n\n{USAGE}"),
+        None => Ok(()),
+    }
+}
+
+/// `patchbayd service ...`: the Windows service interface (`windows_service`).
+fn service_cli(words: &[String], args: Args) -> Result<()> {
+    use patchbay_lib::windows_service as ws;
+    match words.first().map(String::as_str).unwrap_or("status") {
+        "install" => {
+            no_service_args(words)?;
+            ws::install(&service_daemon_args(&args), args.start)
+        }
+        "uninstall" => {
+            no_service_args(words)?;
+            ws::uninstall()
+        }
+        "start" => {
+            no_service_args(words)?;
+            ws::start()
+        }
+        "stop" => {
+            no_service_args(words)?;
+            ws::stop()
+        }
+        "restart" => {
+            no_service_args(words)?;
+            ws::restart()
+        }
+        "status" => {
+            no_service_args(words)?;
+            ws::status()
+        }
+        "run" => {
+            no_service_args(words)?;
+            let data_dir = match args.data_dir.clone() {
+                Some(d) => d,
+                None => patchbay_lib::default_data_dir()?,
+            };
+            match ws::run_service(move || run_daemon(args, data_dir, true)) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    // A service has no console: log it once tracing is up, and write to stderr
+                    // only if there is one (a failed write must not panic here).
+                    tracing::error!("patchbayd service failed: {e:#}");
+                    use std::io::Write as _;
+                    let _ = writeln!(std::io::stderr(), "Error: {e:#}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        other => bail!("unknown service command {other}\n\n{USAGE}"),
+    }
+}
+
+/// The daemon options `service install` saves in the service's command line.
+fn service_daemon_args(args: &Args) -> Vec<String> {
+    let mut extra = Vec::new();
+    if let Some(d) = &args.data_dir {
+        extra.push("--data-dir".to_owned());
+        extra.push(d.to_string_lossy().into_owned());
+    }
+    if let Some(l) = &args.listen {
+        extra.push("--listen".to_owned());
+        extra.push(l.clone());
+    }
+    if let Some(u) = &args.ui_dir {
+        extra.push("--ui-dir".to_owned());
+        extra.push(u.to_string_lossy().into_owned());
+    }
+    if args.no_web {
+        extra.push("--no-web".to_owned());
+    }
+    extra
+}
+
+fn run_daemon(args: Args, data_dir: PathBuf, service: bool) -> Result<()> {
+    let listen = args.listen.clone().unwrap_or_else(|| "127.0.0.1:4420".into());
     if args.agents {
         return print_agents(&data_dir);
     }
@@ -329,20 +441,26 @@ fn main() -> Result<()> {
         println!("{}", url_for(&listen, &token));
         return Ok(());
     }
-
     if let Some(words) = &args.mesh {
         return tokio::runtime::Runtime::new()?.block_on(mesh_cli(words, &args, &data_dir));
     }
 
     patchbay_lib::panic_log::set_dir(&data_dir);
-    patchbay_lib::init_tracing();
+    if service {
+        // A service has no console: its log goes to the data folder.
+        patchbay_lib::init_tracing_to_file(
+            &data_dir.join(patchbay_lib::windows_service::LOG_FILE),
+        )?;
+    } else {
+        patchbay_lib::init_tracing();
+    }
     patchbay_lib::fd_limit::raise_at_startup();
     let rt = tokio::runtime::Runtime::new()?;
     let _ = patchbay_lib::api::RUNTIME.set(rt.handle().clone());
-    rt.block_on(run(args, data_dir, listen))
+    rt.block_on(run(args, data_dir, listen, service))
 }
 
-async fn run(args: Args, data_dir: PathBuf, listen: String) -> Result<()> {
+async fn run(args: Args, data_dir: PathBuf, listen: String, service: bool) -> Result<()> {
     // App events for browser tabs and an attached desktop app.
     let events: patchbay_lib::ipc::server::Events = tokio::sync::broadcast::channel(4096).0;
     let emit = patchbay_lib::ipc::server::ui_sink(events.clone());
@@ -393,12 +511,17 @@ async fn run(args: Args, data_dir: PathBuf, listen: String) -> Result<()> {
         };
         let state = state.clone();
         let task = tokio::spawn(patchbay_lib::web::serve(state, events.clone(), cfg));
-        println!("Patchbay web UI: {}", url_for(&listen, &token));
+        if service {
+            // A service has no console to print to; the log file has the address.
+            tracing::info!("Patchbay web UI: {}", url_for(&listen, &token));
+        } else {
+            println!("Patchbay web UI: {}", url_for(&listen, &token));
+        }
         Some(task)
     };
     #[cfg(not(feature = "web"))]
     {
-        let _ = (&listen, args.no_web, &args.ui_dir);
+        let _ = (&listen, args.no_web, &args.ui_dir, service);
         tracing::info!("built without the web UI; drive this node from the mesh");
     }
 
@@ -406,16 +529,16 @@ async fn run(args: Args, data_dir: PathBuf, listen: String) -> Result<()> {
     let result = match server {
         Some(task) => tokio::select! {
             r = task => r.map_err(anyhow::Error::from).and_then(|r| r),
-            _ = shutdown_signal() => Ok(()),
+            _ = shutdown_signal(service) => Ok(()),
         },
         None => {
-            shutdown_signal().await;
+            shutdown_signal(service).await;
             Ok(())
         }
     };
     #[cfg(not(feature = "web"))]
     let result = {
-        shutdown_signal().await;
+        shutdown_signal(service).await;
         Ok(())
     };
 
@@ -425,11 +548,13 @@ async fn run(args: Args, data_dir: PathBuf, listen: String) -> Result<()> {
     result
 }
 
-/// Waits for SIGINT, SIGTERM or SIGHUP. Installing a handler replaces an inherited SIG_IGN, so a
-/// `nohup patchbayd &` now shuts down on HUP instead of ignoring it.
-async fn shutdown_signal() {
+/// Waits for SIGINT, SIGTERM or SIGHUP, or for the Windows service manager to stop the service.
+/// Installing a handler replaces an inherited SIG_IGN, so a `nohup patchbayd &` now shuts down
+/// on HUP instead of ignoring it.
+async fn shutdown_signal(service: bool) {
     #[cfg(unix)]
     {
+        let _ = service;
         use tokio::signal::unix::{SignalKind, signal};
         let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
         let mut hup = signal(SignalKind::hangup()).expect("SIGHUP handler");
@@ -439,6 +564,18 @@ async fn shutdown_signal() {
             _ = hup.recv() => {}
         }
     }
-    #[cfg(not(unix))]
-    let _ = tokio::signal::ctrl_c().await;
+    #[cfg(windows)]
+    {
+        if service {
+            // The SCM stops the process through the service control handler.
+            patchbay_lib::windows_service::stop_requested().await;
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = service;
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
