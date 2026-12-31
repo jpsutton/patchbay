@@ -49,6 +49,7 @@ mod terminal;
 mod usage;
 mod win_path;
 pub mod web_token;
+pub mod windows_service;
 pub mod browser_access;
 pub mod agent_messaging;
 mod turn_failure;
@@ -7055,15 +7056,54 @@ impl AppState {
     }
 }
 
+fn log_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_env("PATCHBAY_LOG").unwrap_or_else(|_| "info".into())
+}
+
 pub fn init_tracing() {
     // A panic leaves a record in `<data dir>/logs/panic.log` even when the process aborts
     // from it (see `panic_log`); each entry point sets the data dir once it knows it.
     panic_log::install();
+    tracing_subscriber::fmt().with_env_filter(log_filter()).init();
+}
+
+/// Like [`init_tracing`], but appends plain (no ANSI color) log lines to `path` instead of
+/// writing to stdout. The Windows service has no console, so its log goes to a file in the data
+/// folder. The file is created, and its folder made, if needed.
+pub fn init_tracing_to_file(path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct SharedFile(Arc<Mutex<std::fs::File>>);
+    struct SharedFileWriter(Arc<Mutex<std::fs::File>>);
+    impl std::io::Write for SharedFileWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).flush()
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedFile {
+        type Writer = SharedFileWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            SharedFileWriter(self.0.clone())
+        }
+    }
+
+    panic_log::install();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let writer = SharedFile(Arc::new(Mutex::new(file)));
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("PATCHBAY_LOG").unwrap_or_else(|_| "info".into()),
-        )
+        .with_env_filter(log_filter())
+        .with_ansi(false)
+        .with_writer(writer)
         .init();
+    Ok(())
 }
 
 #[cfg(feature = "desktop")]

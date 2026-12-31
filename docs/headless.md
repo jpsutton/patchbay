@@ -69,6 +69,38 @@ systemctl --user enable --now patchbayd
 
 Logs go to the journal: `journalctl --user -u patchbayd`, or `journalctl -u patchbayd@alice`. On first start the address with the token is logged there too, and `patchbayd token` prints it any time.
 
+## Keep it running (Windows service)
+
+`patchbayd` can register itself as a native Windows service named `patchbayd`, which starts automatically at boot and restarts on failure. Run these from an elevated (Administrator) terminal:
+
+```powershell
+patchbayd service install --start
+```
+
+`service install` saves the daemon options you pass (`--data-dir`, `--listen`, `--ui-dir`, `--no-web`) in the service's command line. For example, to point it at your own user's data folder:
+
+```powershell
+patchbayd service install --data-dir "$env:APPDATA\dev.patchbay.app" --listen 127.0.0.1:4420 --start
+```
+
+Running `service install` again updates the command line and settings of an existing service; restart it (`patchbayd service restart`) to pick up new settings. Before replacing the `patchbayd.exe` of an installed service, stop it with `patchbayd service stop` and start it again after updating; Windows won't let you replace a running executable.
+
+| Command | What it does |
+| --- | --- |
+| `patchbayd service status` | Show the state (and pid), start type, account and stored command line. Works without elevation. |
+| `patchbayd service start` | Start the service and wait until it is running. |
+| `patchbayd service stop` | Stop it gracefully (running agents and terminals are stopped) and wait until it is stopped. |
+| `patchbayd service restart` | Stop it if needed, then start it. |
+| `patchbayd service uninstall` | Stop it and remove the service. The data folder is kept. |
+
+The service runs as **LocalSystem** unless you change its account (in `services.msc`, or with `sc.exe config patchbayd obj= ... password= ...`; a user account needs the "Log on as a service" right). LocalSystem has its own `%APPDATA%`, so without `--data-dir` the service's data folder is `C:\Windows\system32\config\systemprofile\AppData\Roaming\dev.patchbay.app`, not your own user's folder. `patchbayd token` in your terminal won't find it unless you pass the same `--data-dir`.
+
+A service has no console, so its log goes to `<data folder>\logs\patchbayd.log` (still filtered by `PATCHBAY_LOG`). The web UI's address and token are logged there on start; `patchbayd token --data-dir <folder>` prints the address any time.
+
+**Security:** the daemon runs agents and terminals as the account the service runs as, and the web token unlocks them. A service running as LocalSystem therefore lets anyone who gets the token run commands as SYSTEM. Keep the default loopback listen address, and consider running the service as a dedicated user account rather than LocalSystem.
+
+`patchbayd service run` is what the SCM starts; it refuses to run outside the service manager.
+
 ## Reaching it from another computer
 
 By default the web UI listens on `127.0.0.1` only. To use it from your laptop, forward the port over SSH:
@@ -152,6 +184,7 @@ app's listener serves this one read-only route and no command path.
 | `--listen <addr>` | Web UI address. Default `127.0.0.1:4420`. |
 | `--ui-dir <dir>` | The built UI to serve, if it isn't in the usual place. |
 | `--no-web` | Don't serve the web UI. The node is then reachable through the mesh only. |
+| `--start` | With `service install`: start the service once installed. |
 | `PATCHBAY_LOG` | Log filter, e.g. `debug` or `patchbay_lib=debug`. Default `info`. |
 
 Only one Patchbay process may own a data folder at a time. `patchbayd` refuses to start while the desktop app runs on the same folder.
