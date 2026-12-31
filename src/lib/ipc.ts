@@ -1835,8 +1835,9 @@ export const api = {
     invoke<void>("code_set_agent", { id, agent, modelRef }),
   codeSetConfigOption: (id: string, configId: string, value: string) =>
     invoke<void>("code_set_config_option", { id, configId, value }),
-  /** Sign the agent in; resolves once its session is up. A browser sign-in can take minutes. */
+  /** Trust the folder Cursor refused, then start the session. */
   codeTrustFolder: (id: string, folder: string) => invoke<void>("code_trust_folder", { id, folder }),
+  /** Sign the agent in; resolves once its session is up. A browser sign-in can take minutes. */
   codeAuthenticate: (id: string, methodId: string, apiKey?: string) =>
     invoke<void>("code_authenticate", { id, methodId, apiKey: apiKey ?? null }),
   codeRewind: (id: string, ordinal: number, preview: string, revertFiles: boolean) =>

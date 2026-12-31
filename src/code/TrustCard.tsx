@@ -18,8 +18,8 @@ export function TrustCard({ sessionId, folder }: { sessionId: string; folder: st
       </div>
       <div className="break-all font-mono text-[13px] text-fg">{folder}</div>
       <div className="text-sm text-muted">
-        Cursor will trust this folder and everything inside it, and remembers it. It edits files in a trusted folder
-        without asking.
+        Cursor will trust this folder and everything inside it, and remembers it. It can edit files in this folder without
+        asking, except configuration files.
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <button

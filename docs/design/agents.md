@@ -352,7 +352,7 @@ Cursor's CLI refuses `session/new` (and `session/load`) with "Workspace Trust Re
 - The click is `code_trust_folder` (over the mesh `code.trust_folder`, in the Privileged class because it raises what the agent may do, for longer than the session). The local socket and limited phones are refused, and an unattended scheduled run gets no card. A desktop attached to a daemon reaches it over that socket, so it gets the terminal step. A browser signed in to a daemon with the web token counts as a person, as it does for approvals.
 - The click takes a one-shot offer, then starts the agent once with `--trust`, after checking again that the session's folder still resolves to the folder shown. Nothing is saved: later starts don't pass the flag, and neither does a sign-in terminal. On macOS and Linux the new process also checks, before it runs Cursor, that it is in the same directory that was checked. Windows has no such second check.
 - Cursor remembers the answer itself, and it covers everything inside the folder (not the rest of an enclosing repository). So there is no Trust button for the home folder, any folder that contains it, or a filesystem root.
-- Cancel only closes the card in that window. The offer lasts until the agent is next started, and a window that opens the session after the failure shows the message without the card until Restart.
+- Cancel only closes the card in that window. The offer lasts until the agent is next started, which also takes the card down, and a window that opens the session after the failure shows the message without the card until Restart.
 - A Cursor CLI that doesn't know `--trust` gets the terminal step in plain words.
 
 ## Custom instructions

@@ -1084,6 +1084,8 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
         permissions: e.state === "exited" ? [] : s.permissions,
         questions: e.state === "exited" ? [] : s.questions,
         auth: e.state === "exited" ? null : s.auth,
+        // A start from anywhere answers the trust card. The refused start's own "exited" keeps it.
+        trust: e.state === "exited" ? s.trust : null,
         // The agent's queue goes with it; this window gets back what it wrote.
         queued: e.state === "exited" ? [] : s.queued,
         restore: e.state === "exited" ? handBack(s.restore, s.queued, useStore.getState().mesh?.nodeId) : s.restore,
@@ -1140,6 +1142,7 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
         extensions: e.extensions ?? { statusLine: false, rewind: false },
         approvalGaps: e.approvalGaps ?? [],
         auth: null,
+        trust: null,
         questions: [],
       };
       if (next.placeholder) {
