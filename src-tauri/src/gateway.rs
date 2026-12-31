@@ -788,21 +788,28 @@ pub(crate) fn list_dirs_local(path: Option<&str>, roots: &[Vec<String>]) -> Resu
     dirs.sort_by_key(|n| n.to_lowercase());
     let truncated = dirs.len() > MAX_DIRS;
     dirs.truncate(MAX_DIRS);
+    // On Windows `canonicalize` spells these verbatim (`\\?\C:\Users\x`). The picker appends `/name`
+    // to open a subfolder, and a verbatim path takes no `/` ("syntax is incorrect", os error 123); the
+    // folder it hands back as a session's cwd would be verbatim too. Show the plain form of the same
+    // folder; keep the verbatim one only when no plain path names it.
+    let shown = |p: &std::path::Path| {
+        crate::win_path::plain_folder(p.to_path_buf()).unwrap_or_else(|| p.to_path_buf()).to_string_lossy().into_owned()
+    };
     // Above a root there is nothing to show a `folders` device: it stops at its roots.
     let parent = (dir != home)
-        .then(|| dir.parent().filter(|p| roots.is_empty() || within(p)).map(|p| p.to_string_lossy().into_owned()))
+        .then(|| dir.parent().filter(|p| roots.is_empty() || within(p)).map(shown))
         .flatten();
     let mut out = json!({
-        "path": dir.to_string_lossy(),
+        "path": shown(&dir),
         "parent": parent,
-        "home": home.to_string_lossy(),
+        "home": shown(&home),
         "dirs": dirs,
         "truncated": truncated,
     });
     // The folders it may use: those of its first set that every set accepts, never one only the host's
     // record (or only the gateway's attestation) allows.
     if !roots.is_empty() {
-        out["roots"] = json!(usable.iter().map(|r| r.to_string_lossy().into_owned()).collect::<Vec<_>>());
+        out["roots"] = json!(usable.iter().map(|r| shown(r)).collect::<Vec<_>>());
     }
     Ok(out)
 }

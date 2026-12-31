@@ -1888,7 +1888,8 @@ async fn a_folders_phone_reaches_only_what_is_inside_its_roots() {
     }
 
     // Browsing: it starts at its root, cannot step above it, and `..` and outside paths are refused.
-    let top = root.canonicalize().unwrap();
+    // Plain, not verbatim: the picker appends `/name` to this, which a `\\?\` path refuses on Windows.
+    let top = crate::win_path::strip_windows_verbatim(root.canonicalize().unwrap()).unwrap();
     let l = gw(&a, &pid, "remote.list_dirs", json!({ "host": an })).await.unwrap();
     assert_eq!(l["path"], top.to_string_lossy().as_ref());
     assert_eq!(l["home"], top.to_string_lossy().as_ref());
@@ -2087,7 +2088,7 @@ async fn the_host_holds_a_folders_phone_to_both_its_record_and_the_attested_root
     assert!(call("code.create", &pid, Some("own".into()), &both).is_ok(), "a looser attestation never widens the record");
     assert!(call("code.create", &pid, Some("own".into()), &r2).is_err(), "the record still decides");
     // What it is told it may browse is the intersection too: the top is a folder both accept.
-    let canon = |p: &Path| p.canonicalize().unwrap().to_string_lossy().into_owned();
+    let canon = |p: &Path| crate::win_path::strip_windows_verbatim(p.canonicalize().unwrap()).unwrap().to_string_lossy().into_owned();
     let l = a.state.mesh.rpc(&bn, "fs.dirs", json!({ "origin": pid, "scope": format!("folders:{}", both.display()) })).await.unwrap();
     assert_eq!((l["path"].clone(), l["roots"].clone()), (json!(canon(&both)), json!([canon(&both)])), "{l}");
     let wider = format!("folders:{}", base.display());
