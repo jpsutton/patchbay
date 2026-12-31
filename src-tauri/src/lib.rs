@@ -3119,11 +3119,11 @@ async fn code_auto_title(state: &AppState, id: String) -> CmdResult<String> {
 }
 
 async fn code_start_local(state: &AppState, id: String) -> anyhow::Result<()> {
-    code_start_as(state, id, false, None).await
+    code_start_as(state, id, false, None, None).await
 }
 
 async fn code_start_for_run(state: &AppState, id: String, run_id: &str) -> anyhow::Result<()> {
-    code_start_as(state, id, false, Some(run_id.to_owned())).await
+    code_start_as(state, id, false, Some(run_id.to_owned()), None).await
 }
 
 /// `limited`: a limited phone's start; the agent is re-judged on the row the session is launched from.
@@ -3132,6 +3132,7 @@ async fn code_start_as(
     id: String,
     limited: bool,
     scheduled_run: Option<String>,
+    trust: Option<String>,
 ) -> anyhow::Result<()> {
     #[cfg(test)]
     hold_point(state, "start").await;
@@ -3178,6 +3179,7 @@ async fn code_start_as(
             message_bridge,
             limited,
             scheduled_run.as_deref(),
+            trust.as_deref(),
         )
     })
     .await??;
@@ -3539,7 +3541,7 @@ async fn code_prompt_as(
     }
     // An idle session may have no live agent process; start it so the message can run.
     if !state.code.is_running(&id) {
-        code_start_as(state, id.clone(), limited, None).await?;
+        code_start_as(state, id.clone(), limited, None, None).await?;
     }
     // Stage 6d: one prompt boundary for team seats (dispatch brief, team_send → send_agent_message,
     // create brief, seat swap handoff, mesh agent message, human prompts). Agent-origin text is
@@ -5128,6 +5130,24 @@ async fn code_authenticate(
     Ok(state.code.authenticate(&id, method_id, api_key).await?)
 }
 
+/// A person's click on the trust card (`trustRequired`): restart the agent so that Cursor trusts
+/// `folder`, the one the card showed.
+async fn code_trust_folder(state: &AppState, id: String, folder: String) -> CmdResult<()> {
+    if let Some(host) = remote_host(state, &id)? {
+        state.mesh.rpc(&host, "code.trust_folder", serde_json::json!({ "id": id, "folder": folder })).await?;
+        return Ok(());
+    }
+    Ok(code_trust_folder_local(state, id, folder).await?)
+}
+
+async fn code_trust_folder_local(state: &AppState, id: String, folder: String) -> anyhow::Result<()> {
+    ensure_local_host(state, &id)?;
+    if !state.code.take_trust_offer(&id, &folder) {
+        anyhow::bail!("that trust question is no longer open. Press Restart to see it again.");
+    }
+    code_start_as(state, id, false, None, Some(folder)).await
+}
+
 /// Switch a session that hasn't started yet to another agent. The agent here stops; whoever asked
 /// starts the new one, as when opening the session.
 async fn code_set_agent_local(state: &AppState, id: &str, agent: &str, model_ref: Option<&str>) -> anyhow::Result<()> {
@@ -5844,7 +5864,7 @@ impl mesh::RpcHandler for MeshRpc {
         match method.as_str() {
             "code.start" => {
                 let limited = gateway::origin_is_limited(&state.db, &p)?;
-                code_start_as(state, id()?, limited, None)
+                code_start_as(state, id()?, limited, None, None)
                     .await
                     .map(|_| Value::Null)
             }
@@ -5989,6 +6009,13 @@ impl mesh::RpcHandler for MeshRpc {
                 let method = param(&p, "methodId")?.to_owned();
                 let key = p["apiKey"].as_str().map(str::to_owned);
                 state.code.authenticate(&id()?, method, key).await.map(|_| Value::Null)
+            }
+            "code.trust_folder" => {
+                // Cursor is not an agent a limited phone may steer.
+                if gateway::origin_is_limited(&state.db, &p)? {
+                    anyhow::bail!("a limited device can't trust a folder");
+                }
+                code_trust_folder_local(state, id()?, param(&p, "folder")?.to_owned()).await.map(|_| Value::Null)
             }
             "code.set_agent" => {
                 code_set_agent_local(state, &id()?, param(&p, "agent")?, p["modelRef"].as_str()).await.map(|_| Value::Null)

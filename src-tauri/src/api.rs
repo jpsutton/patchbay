@@ -68,6 +68,14 @@ pub fn refusal(caller: Caller, cmd: &str) -> Option<String> {
     if cmd.starts_with("team_item_brief_") && caller != Caller::Desktop {
         return Some("Item briefs are set only in the Patchbay app".to_owned());
     }
+    // Trusting a folder is a person's answer: an agent with a shell reaches the socket.
+    if cmd == "code_trust_folder" && caller == Caller::Socket {
+        return Some(
+            "Patchbay can't trust a folder from here. Run `cursor-agent` in that folder in a terminal, answer its trust \
+             question, then press Restart."
+                .to_owned(),
+        );
+    }
     // A scheduled task is a standing unattended grant: only a person at this computer's window may
     // make, change, run or even read one. No agent, mesh peer, phone, browser or CLI path exists.
     (cmd.starts_with("scheduled_") && caller != Caller::Desktop)
@@ -249,6 +257,7 @@ commands! {
     code_set_model(id, model_id);
     code_set_config_option(id, config_id, value);
     code_authenticate(id, method_id, api_key);
+    code_trust_folder(id, folder);
     code_set_agent(id, agent, model_ref);
     code_set_mode(id, mode_id);
     code_set_permission_mode(id, mode);
@@ -538,6 +547,13 @@ mod tests {
         for caller in [Caller::Socket, Caller::Web] {
             assert!(refusal(caller, "team_item_brief_set").is_some(), "{caller:?}");
         }
+    }
+
+    #[test]
+    fn a_folder_is_never_trusted_from_the_local_socket() {
+        assert!(refusal(Caller::Socket, "code_trust_folder").is_some());
+        assert!(refusal(Caller::Desktop, "code_trust_folder").is_none());
+        assert!(refusal(Caller::Web, "code_trust_folder").is_none());
     }
 
     #[test]
