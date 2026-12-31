@@ -290,36 +290,9 @@ jobs:
     continue-on-error: true
     # A cold build compiles Tauri, its plugins and every crate for Windows.
     timeout-minutes: 120
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # pb-20261224-02: v0 caches hold a portable-pty built from the source our old build.rs
-          # rewrote. Cargo does not re-check registry sources, so it would reuse that build.
-          prefix-key: v1-rust
-          workspaces: |
-            src-tauri -> target
-            crates/patchbay-mesh -> target
-            crates/patchbay-llm -> target
-            crates/patchbay-agent -> target
-          # A run that fails (known failures) must still save its build for the next one.
-          cache-on-failure: true
-      - name: The CI script's own tests
-        run: python -m unittest scripts/ci/test_windows_tests.py
-      - name: Cargo tests, in place, against the baseline
-        run: python scripts/ci/windows_tests.py
-      - name: Windows test logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-test-logs
-          path: windows-test-logs/
-          if-no-files-found: warn
-          retention-days: 14
+      - uses: ./.github/actions/windows-tests
 
   # The phone app (remote/) on Linux: its frontend builds and its backend compiles. The APK
   # itself builds on release pull requests (build.yml).
