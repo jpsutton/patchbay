@@ -1565,21 +1565,27 @@ mod tests {
 
     #[test]
     fn a_uri_is_judged_by_the_file_it_opens() {
+        use Class::{Outside, ProjectEdit, Unknown};
         let (_d, cwd, _) = project();
+        let root = url::Url::from_file_path(&cwd).unwrap();
         let mut wrong = Vec::new();
-        for (uri, want) in [
-            (format!("file://{cwd}/src/lib.rs"), Class::ProjectEdit),
-            (format!("file://{cwd}/src/a%20b.rs"), Class::ProjectEdit),
-            ("src/lib.rs".to_owned(), Class::ProjectEdit),
-            (format!("file://{cwd}/%2egit/config"), Class::Outside),
-            (format!("file://{cwd}/src/..%2f..%2felsewhere/x"), Class::Outside),
-            ("file:/etc/hosts".to_owned(), Class::Outside),
-            ("FILE:///etc/hosts".to_owned(), Class::Outside),
-            ("https://example.test/a".to_owned(), Class::Unknown),
+        // The URI, its class off Windows, its class on Windows.
+        for (uri, unix, windows) in [
+            // Windows: the URI as written is judged too, and its `C:` reads as a name with a stream.
+            (format!("{root}/src/lib.rs"), ProjectEdit, Outside),
+            (format!("{root}/src/a%20b.rs"), ProjectEdit, Outside),
+            ("src/lib.rs".to_owned(), ProjectEdit, ProjectEdit),
+            (format!("{root}/%2egit/config"), Outside, Outside),
+            (format!("{root}/src/..%2f..%2felsewhere/x"), Outside, Outside),
+            // Windows: without a drive the URI opens no file, so it can't be judged.
+            ("file:/etc/hosts".to_owned(), Outside, Unknown),
+            ("FILE:///etc/hosts".to_owned(), Outside, Unknown),
+            ("https://example.test/a".to_owned(), Unknown, Unknown),
         ] {
+            let want = if cfg!(windows) { windows } else { unix };
             for raw in [json!({ "uri": uri }), json!({ "files": [{ "uri": uri }] })] {
                 let got = classify(&with(&edit("src/a.rs"), &json!({ "rawInput": raw })), &claude_opts(), &cwd);
-                if got != want && !(cfg!(windows) && want != Class::ProjectEdit) {
+                if got != want {
                     wrong.push(format!("{raw}: {got:?}, want {want:?}"));
                 }
             }
