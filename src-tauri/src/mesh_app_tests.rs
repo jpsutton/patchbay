@@ -14353,3 +14353,70 @@ async fn a_hung_start_does_not_hold_up_later_creates_and_wakes_for_good() {
     assert!(started.try_recv().is_err(), "an agent started after its caller was told it would not");
     assert_eq!(a.state.db.count_created_by(&creator).unwrap(), 1, "only the stopped child");
 }
+
+/// Cursor's folder trust from another computer: only a click on an open question starts the agent with `--trust`,
+/// on the computer that runs it, and a limited device is refused there.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_computer_answers_the_trust_question_and_a_limited_origin_cannot() {
+    use std::os::unix::fs::PermissionsExt;
+    let (a, b) = (node("alpha-trust"), node("bravo-trust"));
+    link(&a, &b).await;
+    let bn = b.state.mesh.node_id().to_owned();
+    let log = b.dir.join("starts.txt");
+    let script = b.dir.join("cursor-agent");
+    // Records how it was started, then refuses any session, flag or not.
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+echo "$*" >> '{}'
+while read -r line; do
+  id=${{line#*'"id":'}}
+  id=${{id%%[!0-9]*}}
+  case "$line" in
+    *'"initialize"'*) echo '{{"jsonrpc":"2.0","id":'$id',"result":{{"protocolVersion":1}}}}' ;;
+    *) echo '{{"jsonrpc":"2.0","id":'$id',"error":{{"code":-32600,"message":"Workspace Trust Required"}}}}' ;;
+  esac
+done
+"#,
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut prefs = crate::prefs::load(&b.state.db);
+    prefs.agent_paths.insert("cursor".into(), script.to_string_lossy().into_owned());
+    crate::prefs::save(&b.state.db, &prefs).unwrap();
+    let proj = b.dir.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let folder = crate::code::resolved_folder(&proj).unwrap();
+    let s = b.state.db.create_code_session(&proj.to_string_lossy(), None, "cursor", "default").unwrap();
+    b.state.db.set_code_session_host(&s.id, &bn, &s.cwd, None).unwrap();
+    until("A holds it", 10, || host_of(&a, &s.id).is_some()).await;
+    let starts = || std::fs::read_to_string(&log).unwrap_or_default().lines().map(str::to_owned).collect::<Vec<_>>();
+    let answer = || crate::code_trust_folder(&a.state, s.id.clone(), folder.clone());
+
+    let e = answer().await.expect_err("no question is open");
+    assert!(e.0.contains("no longer open"), "{}", e.0);
+    assert!(starts().is_empty());
+
+    crate::code_start_local(&b.state, s.id.clone()).await.unwrap();
+    until("the question is open", 15, || !b.state.code.is_running(&s.id) && starts().len() == 1).await;
+    let (_p, pid) = scoped_phone(&a, "own", "own-trust").await;
+    until("B holds the record", 10, || members::get(&b.state.db, &pid).unwrap().is_some_and(|m| m.is_scoped())).await;
+    // Even on a session that is the phone's own.
+    b.state.db.set_code_session_owner(&s.id, &format!("phone:{pid}")).unwrap();
+    let e = a
+        .state
+        .mesh
+        .rpc(&bn, "code.trust_folder", json!({ "id": s.id, "folder": folder, "origin": pid, "scope": "own" }))
+        .await
+        .expect_err("the host must refuse a limited device");
+    assert!(format!("{e:#}").contains("isn't available with this device's access"), "{e:#}");
+    assert_eq!(starts(), ["acp"]);
+
+    answer().await.expect("one click");
+    until("the trusted start", 15, || starts().len() == 2).await;
+    assert_eq!(starts()[1], "acp --trust");
+}

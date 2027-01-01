@@ -20,6 +20,11 @@ pub mod questions;
 pub(crate) mod session_limit;
 pub mod stall;
 pub mod titles;
+mod trust;
+#[cfg(all(test, unix))]
+pub(crate) fn resolved_folder(path: &std::path::Path) -> Option<String> {
+    trust::resolve(path)
+}
 pub mod usage_reading;
 pub mod wire;
 
@@ -156,6 +161,9 @@ pub struct CodeManager {
     /// Why a turn with a card open was cancelled, until the agent and the senders are told.
     pub cancel_notes: cancel_note::CancelNotes,
     pub questions: PendingQuestions,
+    /// The folder each session's agent last asked a person to trust (`trust`). Taken by the click,
+    /// dropped at the next start.
+    trust_offers: Arc<Mutex<HashMap<String, String>>>,
     /// Sessions whose agent is in the middle of a turn.
     busy: Mutex<std::collections::HashSet<String>>,
     /// The last turn's outcome per session (`None` when no turn ended since the manager started).
@@ -494,7 +502,18 @@ impl CodeManager {
             message_bridge,
             false,
             None,
+            None,
         )
+    }
+
+    /// The person's click on the trust card: true once, for the folder the card showed.
+    pub fn take_trust_offer(&self, code_session_id: &str, folder: &str) -> bool {
+        let mut offers = self.trust_offers.lock().unwrap();
+        let offered = offers.get(code_session_id).is_some_and(|f| f == folder);
+        if offered {
+            offers.remove(code_session_id);
+        }
+        offered
     }
 
     /// [`Self::start`]; `limited`: the start is a limited phone's, so the agent is judged on the very row the session is
@@ -509,6 +528,8 @@ impl CodeManager {
         message_bridge: Option<crate::agent_messaging::AgentMessagingBridge>,
         limited: bool,
         scheduled_run: Option<&str>,
+        // The folder a person just agreed to trust; this one start gets Cursor's flag.
+        trust: Option<&str>,
     ) -> Result<()> {
         // Refused before the preflight stops anything: the row is read again below, on the one the launch uses.
         if limited {
@@ -526,6 +547,10 @@ impl CodeManager {
             crate::gateway::limited_may_steer_row(&session)?;
         }
         self.require_current_generation(&current)?;
+        self.trust_offers.lock().unwrap().remove(code_session_id);
+        let trusted = trust
+            .map(|shown| trust::grant(&session.agent, &session.cwd, shown, agents::home_dir().as_deref()))
+            .transpose()?;
         #[cfg(test)]
         {
             // Test stand-ins intentionally bypass backend preparation (which can fail when, for
@@ -541,7 +566,10 @@ impl CodeManager {
                 return Ok(());
             }
         }
-        let launch = agents::prepare(&db, data_dir, &session)?;
+        let mut launch = agents::prepare(&db, data_dir, &session)?;
+        if trusted.is_some() {
+            launch.args.push(trust::FLAG.to_owned());
+        }
         #[cfg(test)]
         if let Some(hook) = self.before_second_gate.lock().unwrap().take() { hook(); }
         crate::teams::gate_session_start(&db, data_dir, self, &session)?;
@@ -558,9 +586,13 @@ impl CodeManager {
             let db = db.clone();
             let csid = code_session_id.to_owned();
             let current = current.clone();
+            let offers = self.trust_offers.clone();
             Arc::new(move |env: acp::Envelope| {
                 if !current.lets_through(&env.event) {
                     return;
+                }
+                if let acp::CodeEvent::TrustRequired { folder } = &env.event {
+                    offers.lock().unwrap().insert(csid.clone(), folder.clone());
                 }
                 if let acp::CodeEvent::SessionReady { loaded, .. } = &env.event {
                     import_claude::settle_fallback(&db, &csid, *loaded);
@@ -606,7 +638,9 @@ impl CodeManager {
             code_session_id: csid.clone(),
             agent: session.agent.clone(),
             launch,
-            cwd: PathBuf::from(&session.cwd),
+            // With the flag Cursor trusts the process's folder, so it starts in the one shown.
+            pin: trusted.as_ref().map(|t| t.1),
+            cwd: trusted.map(|t| t.0).unwrap_or_else(|| PathBuf::from(&session.cwd)),
             data_dir: data_dir.to_path_buf(),
             resume: session.acp_session_id.clone(),
             pending: self.pending.clone(),
@@ -1288,6 +1322,158 @@ mod tests {
     use super::*;
     use super::acp::PendingPermission;
 
+    /// A stand-in Cursor CLI for the trust tests: a script set as Cursor's path, and a session on it.
+    #[cfg(unix)]
+    fn stand_in_cursor(dir: &std::path::Path, body: &str, cwd: &std::path::Path) -> (Arc<Db>, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("cursor-agent");
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let db = Arc::new(Db::open(&dir.join("db.sqlite")).unwrap());
+        let mut prefs = crate::prefs::load(&db);
+        prefs.agent_paths.insert("cursor".into(), script.to_string_lossy().into_owned());
+        crate::prefs::save(&db, &prefs).unwrap();
+        let session = db.create_code_session(&cwd.to_string_lossy(), None, "cursor", "default").unwrap();
+        (db, session.id)
+    }
+
+    /// The events of one start, up to the agent's exit.
+    #[cfg(unix)]
+    fn until_exit(events: &std::sync::mpsc::Receiver<acp::CodeEvent>) -> Vec<acp::CodeEvent> {
+        let mut seen = Vec::new();
+        loop {
+            let e = events.recv_timeout(std::time::Duration::from_secs(20)).expect("the start ends");
+            let done = matches!(&e, acp::CodeEvent::Status { state, .. } if state == "exited");
+            seen.push(e);
+            if done {
+                return seen;
+            }
+        }
+    }
+
+    /// The whole path: refused, asked, one click, one `--trust` start in the folder shown.
+    #[cfg(unix)]
+    #[test]
+    fn one_click_gives_one_start_the_trust_flag_in_the_folder_shown() {
+        let dir = crate::test_support::TestDir::new("pb", "trust-flow");
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&project, &link).unwrap();
+        let log = dir.join("starts.txt");
+        // Records how it was started, then refuses any session, flag or not.
+        let script = format!(
+            r#"#!/bin/sh
+echo "$(pwd -P) $*" >> '{}'
+while read -r line; do
+  id=$(echo "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  case "$line" in
+    *'"initialize"'*) echo '{{"jsonrpc":"2.0","id":'$id',"result":{{"protocolVersion":1}}}}' ;;
+    *) echo '{{"jsonrpc":"2.0","id":'$id',"error":{{"code":-32600,"message":"Workspace Trust Required"}}}}' ;;
+  esac
+done
+"#,
+            log.display()
+        );
+        let (db, id) = stand_in_cursor(&dir, &script, &link);
+        let manager = CodeManager::default();
+        let (tx, events) = std::sync::mpsc::channel();
+        let sink: Sink = Arc::new(move |e: acp::Envelope| drop(tx.send(e.event)));
+        let start = |trust: Option<&str>| manager.start_as(sink.clone(), db.clone(), &dir, &id, None, false, None, trust);
+        let asked = |seen: Vec<acp::CodeEvent>| {
+            seen.into_iter().find_map(|e| match e {
+                acp::CodeEvent::TrustRequired { folder } => Some(folder),
+                _ => None,
+            })
+        };
+        let real = trust::resolve(&project).unwrap();
+        let starts = || std::fs::read_to_string(&log).unwrap().lines().map(str::to_owned).collect::<Vec<_>>();
+
+        start(None).unwrap();
+        assert_eq!(asked(until_exit(&events)).as_deref(), Some(real.as_str()));
+        assert_eq!(starts(), [format!("{real} acp")], "never the flag without a click");
+
+        // The link moves between the card and the click: nothing is started, nothing trusted.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), &link).unwrap();
+        assert!(start(Some(&real)).is_err());
+        assert_eq!(starts().len(), 1);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&project, &link).unwrap();
+
+        start(None).unwrap();
+        until_exit(&events);
+        assert!(!manager.take_trust_offer(&id, "/another/folder"));
+        assert!(manager.take_trust_offer(&id, &real));
+        assert!(!manager.take_trust_offer(&id, &real), "one click, one start");
+        start(Some(&real)).unwrap();
+        assert_eq!(asked(until_exit(&events)), None, "refused despite the flag: not asked again");
+        assert_eq!(starts().last().unwrap(), &format!("{real} acp --trust"));
+
+        start(None).unwrap();
+        until_exit(&events);
+        assert_eq!(starts().last().unwrap(), &format!("{real} acp"), "the flag is not kept");
+    }
+
+    /// The folder is swapped for a link after every check and before the spawn.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_swapped_before_the_spawn_starts_nothing() {
+        let dir = crate::test_support::TestDir::new("pb", "trust-swap");
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        let log = dir.join("starts.txt");
+        let script = format!("#!/bin/sh\necho started >> '{}'\nexit 1\n", log.display());
+        let (db, id) = stand_in_cursor(&dir, &script, &project);
+        let shown = trust::resolve(&project).unwrap();
+        let manager = CodeManager::default();
+        let (from, aside, to) = (project.clone(), dir.join("aside"), dir.join("elsewhere"));
+        *manager.before_second_gate.lock().unwrap() = Some(Box::new(move || {
+            std::fs::rename(&from, &aside).unwrap();
+            std::os::unix::fs::symlink(&to, &from).unwrap();
+        }));
+        let (tx, events) = std::sync::mpsc::channel();
+        let sink: Sink = Arc::new(move |e: acp::Envelope| drop(tx.send(e.event)));
+        manager.start_as(sink, db, &dir, &id, None, false, None, Some(&shown)).unwrap();
+        let errors: Vec<_> = until_exit(&events)
+            .into_iter()
+            .filter_map(|e| match e {
+                acp::CodeEvent::Error { message } => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert!(errors.iter().any(|m| m.contains("folder changed while Cursor was starting")), "{errors:?}");
+        assert!(!log.exists(), "the agent ran in a folder nobody was shown");
+    }
+
+    /// An older Cursor CLI that doesn't know `--trust` gets the terminal step in plain words.
+    #[cfg(unix)]
+    #[test]
+    fn an_older_cursor_cli_is_answered_in_plain_words() {
+        let dir = crate::test_support::TestDir::new("pb", "trust-old");
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let script = "#!/bin/sh\necho \"error: unknown option '--trust'\" >&2\nexit 1\n";
+        let (db, id) = stand_in_cursor(&dir, script, &project);
+        let (tx, events) = std::sync::mpsc::channel();
+        let sink: Sink = Arc::new(move |e: acp::Envelope| drop(tx.send(e.event)));
+        let folder = trust::resolve(&project).unwrap();
+        // Kept: dropping the manager stops the agent before it can fail.
+        let manager = CodeManager::default();
+        manager.start_as(sink, db, &dir, &id, None, false, None, Some(&folder)).unwrap();
+        let message = until_exit(&events)
+            .into_iter()
+            .find_map(|e| match e {
+                acp::CodeEvent::Error { message } => Some(message),
+                _ => None,
+            })
+            .expect("an error");
+        assert!(message.contains("Run `cursor-agent` in "), "{message}");
+        assert!(!message.contains("unknown option"), "{message}");
+    }
+
     #[test]
     fn replaced_agent_goes_quiet() {
         let m = CodeManager::default();
@@ -1366,7 +1552,7 @@ mod tests {
         });
 
         manager
-            .start_as(sink, db, &dir, &sid, None, false, Some(&sid))
+            .start_as(sink, db, &dir, &sid, None, false, Some(&sid), None)
             .unwrap();
         assert_eq!(starts.try_recv().unwrap().0, sid);
         assert_eq!(received.try_iter().collect::<Vec<_>>(), vec![sid]);

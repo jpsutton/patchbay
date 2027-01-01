@@ -1036,6 +1036,12 @@ async fn code_fork(r: Shared<'_>, id: String, ordinal: Option<u64>, preview: Str
 }
 
 #[tauri::command]
+async fn code_trust_folder(r: Shared<'_>, id: String, folder: String) -> CmdResult<()> {
+    r.code("code.trust_folder", json!({ "id": id, "folder": folder })).await?;
+    Ok(())
+}
+
+#[tauri::command]
 async fn code_permission_respond(
     r: Shared<'_>,
     request_id: String,
@@ -1283,6 +1289,7 @@ pub fn run() {
             code_set_config_option,
             code_rewind,
             code_fork,
+            code_trust_folder,
             code_permission_respond,
             code_question_respond,
             code_usage,

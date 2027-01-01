@@ -923,6 +923,8 @@ export type CodeEvent =
   | { type: "authRequired"; message: string; methods: AuthChoice[] }
   /** A mid-session sign-in worked; the session goes on. */
   | { type: "authResolved" }
+  /** Cursor won't open this folder until a person trusts it. */
+  | { type: "trustRequired"; folder: string }
   /** Something the agent sent that Patchbay can't show; `raw` is its payload. */
   | { type: "unrecognized"; message: string; raw: unknown };
 
@@ -1833,6 +1835,8 @@ export const api = {
     invoke<void>("code_set_agent", { id, agent, modelRef }),
   codeSetConfigOption: (id: string, configId: string, value: string) =>
     invoke<void>("code_set_config_option", { id, configId, value }),
+  /** Trust the folder Cursor refused, then start the session. */
+  codeTrustFolder: (id: string, folder: string) => invoke<void>("code_trust_folder", { id, folder }),
   /** Sign the agent in; resolves once its session is up. A browser sign-in can take minutes. */
   codeAuthenticate: (id: string, methodId: string, apiKey?: string) =>
     invoke<void>("code_authenticate", { id, methodId, apiKey: apiKey ?? null }),

@@ -235,7 +235,7 @@ pub fn code_class(method: &str) -> Option<Class> {
         | "code.question" | "code.auto_title" => DriveSession,
         // `set_mode` and `set_config_option` can raise the approval mode, so they count with it.
         "code.set_permission_mode" | "code.set_agent" | "code.authenticate" | "code.set_mode"
-        | "code.set_config_option" => Privileged,
+        | "code.set_config_option" | "code.trust_folder" => Privileged,
         _ => return None,
     })
 }

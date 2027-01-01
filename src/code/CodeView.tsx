@@ -52,6 +52,7 @@ import { PermissionCard, PlanDocCard, planDocOf, StopButton, ToolCallCard, ToolG
 import { groupSummary } from "./toolTiming";
 import { toolDescription } from "./toolLabel";
 import { SignInCard } from "./SignInCard";
+import { TrustCard } from "./TrustCard";
 import { WorkingIndicator } from "./WorkingIndicator";
 import { workingStatus } from "../lib/workingStatus";
 import { SubagentsPanel } from "./SubagentsPanel";
@@ -1210,7 +1211,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
   }, [!!session]);
   /** Forces a re-render when the post-foreground idle window expires. */
   const [, setIdleTick] = useState(0);
-  const sticky = useStickyScroll([state?.entries, state?.toolCalls, state?.permissions, state?.auth]);
+  const sticky = useStickyScroll([state?.entries, state?.toolCalls, state?.permissions, state?.auth, state?.trust]);
   // Find in session (Cmd/Ctrl+F): the bar is open for this pane only while it has the focus.
   const [finding, setFinding] = useState(false);
   /** The text find opens with, and a key that restarts the bar when search across sessions sends a new one. */
@@ -1915,7 +1916,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
     }
   }
 
-  const needsYou = (s?.permissions.length ?? 0) > 0 || (s?.questions.length ?? 0) > 0 || !!s?.auth;
+  const needsYou = (s?.permissions.length ?? 0) > 0 || (s?.questions.length ?? 0) > 0 || !!s?.auth || !!s?.trust;
   const toolStallMs = stallNoticeMinutes && stallNoticeMinutes > 0 ? stallNoticeMinutes * 60 * 1000 : undefined;
   const stalled = working && (s?.stalled != null || (s && workingStatus(toolStallMs ? { ...s, toolStallMs } : s).kind === "stalled"));
   // The status light: amber = needs you, warn = stalled, blue = working, green = ready, red = stopped.
@@ -2387,6 +2388,7 @@ export function CodeView({ leading }: { leading?: ReactNode } = {}) {
                     cwd={session.cwd}
                   />
                 ))}
+                {s?.trust && <TrustCard sessionId={session.id} folder={s.trust} />}
                 {s?.auth && (
                   <SignInCard
                     key={session.id}

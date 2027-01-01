@@ -225,6 +225,11 @@ pub enum CodeEvent {
     },
     /// A sign-in asked for mid-session worked; the session goes on, and the user resends.
     AuthResolved,
+    /// Cursor doesn't trust `folder` (the session's resolved working folder) and didn't start. A
+    /// person may trust it with `code_trust_folder`; the `error` that follows says the rest.
+    TrustRequired {
+        folder: String,
+    },
     /// Something the agent sent that Patchbay can't show (an update type or content it doesn't
     /// know): a dim line in the transcript, with the raw payload.
     Unrecognized {
@@ -1122,6 +1127,8 @@ pub struct SpawnSpec {
     pub agent: String,
     pub launch: Launch,
     pub cwd: PathBuf,
+    /// A trusted start: the directory the child must find itself in.
+    pub pin: Option<super::trust::Pin>,
     /// Patchbay data dir (teams.db); used to enrich worker git permission prompts.
     pub data_dir: PathBuf,
     /// Existing ACP session to `session/load`; `None` creates a new one.
@@ -1522,6 +1529,7 @@ mod tool_call_tests {
         let pgid = Arc::new(AtomicU32::new(0));
         let group_stop_failed = Arc::new(AtomicBool::new(false));
         let (tx, thread) = super::spawn(SpawnSpec {
+            pin: None,
             sink: Arc::new(|_| {}),
             code_session_id: "starting-test".into(),
             agent: "slow-start".into(),
@@ -1595,6 +1603,7 @@ mod tool_call_tests {
         let errors: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         let seen = errors.clone();
         let (_tx, thread) = super::spawn(SpawnSpec {
+            pin: None,
             sink: Arc::new(move |env| {
                 let text = serde_json::to_string(&env).unwrap_or_default();
                 if text.contains("may not start") {
@@ -1638,6 +1647,113 @@ mod tool_call_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// An agent that refuses to open a session with Cursor's Workspace Trust error. Returns the
+    /// methods it was asked and every event sent.
+    fn trust_refused(agent: &str, cwd: &std::path::Path, args: &[&str], resume: bool, unattended: bool) -> (Vec<String>, Vec<Value>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let events: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let (methods, seen) = (asked.clone(), events.clone());
+        let native: super::NativeAgent = Arc::new(move |input, mut output| {
+            let methods = methods.clone();
+            Box::pin(async move {
+                let mut lines = tokio::io::BufReader::new(input).lines();
+                while let Some(line) = lines.next_line().await? {
+                    let v: Value = serde_json::from_str(&line)?;
+                    let method = v["method"].as_str().unwrap_or_default().to_owned();
+                    let mut reply = json!({ "jsonrpc": "2.0", "id": v["id"] });
+                    if method == "initialize" {
+                        reply["result"] = json!({ "protocolVersion": 1, "agentCapabilities": { "loadSession": true }, "authMethods": [] });
+                    } else {
+                        reply["error"] = json!({ "code": -32600, "message": "Invalid request: Workspace Trust Required: /said/by/the/agent is not trusted." });
+                    }
+                    methods.lock().unwrap().push(method);
+                    output.write_all(format!("{reply}\n").as_bytes()).await?;
+                }
+                Ok(())
+            })
+        });
+        let (_tx, thread) = super::spawn(SpawnSpec {
+            pin: None,
+            sink: Arc::new(move |e: Envelope| seen.lock().unwrap().push(serde_json::to_value(&e.event).unwrap())),
+            code_session_id: "cs".into(),
+            agent: agent.into(),
+            launch: crate::code::agents::Launch {
+                program: Default::default(),
+                args: args.iter().map(|a| (*a).to_owned()).collect(),
+                env: Vec::new(),
+                env_remove: Vec::new(),
+                ext: Default::default(),
+                session_meta: json!({}),
+                initial_model: None,
+                login_hint: "",
+                approvals: Default::default(),
+                native: Some(native),
+                scrub_git_env: false,
+                launched_as_worker: false,
+            },
+            cwd: cwd.to_path_buf(),
+            data_dir: cwd.to_path_buf(),
+            resume: resume.then(|| "stored".into()),
+            pending: Arc::default(),
+            questions: Arc::default(),
+            on_session: Box::new(|_| {}),
+            auto_approve: Arc::new(|_, _| None),
+            permission_mode: Arc::new(|| None),
+            unattended: Arc::new(move || unattended),
+            mcp: Box::new(|_| (Vec::new(), Vec::new())),
+            process_group: Arc::default(),
+            group_stop_failed: Arc::default(),
+            stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        thread.join().unwrap();
+        let asked = asked.lock().unwrap().clone();
+        let events = events.lock().unwrap().clone();
+        (asked, events)
+    }
+
+    fn of_type<'a>(events: &'a [Value], kind: &str) -> Vec<&'a Value> {
+        events.iter().filter(|e| e["type"] == kind).collect()
+    }
+
+    #[test]
+    fn cursors_trust_refusal_asks_with_the_sessions_real_folder() {
+        let dir = crate::test_support::TestDir::new("pb", "acp-trust");
+        std::fs::create_dir_all(&dir).unwrap();
+        let folder = crate::code::trust::resolve(&dir).unwrap();
+        for resume in [false, true] {
+            let (asked, events) = trust_refused("cursor", &dir, &[], resume, false);
+            let trust = of_type(&events, "trustRequired");
+            assert_eq!(trust.len(), 1, "{events:?}");
+            assert_eq!(trust[0]["folder"], folder.as_str(), "from Patchbay, not from the agent's text");
+            // The plain error too, for a client that doesn't know the card.
+            let error = of_type(&events, "error");
+            assert!(error[0]["message"].as_str().unwrap().contains(&folder), "{events:?}");
+            // A refused load is not replaced by a new session, so the resume id survives.
+            assert_eq!(asked, ["initialize", if resume { "session/load" } else { "session/new" }]);
+            assert!(of_type(&events, "notice").is_empty(), "{events:?}");
+        }
+    }
+
+    #[test]
+    fn no_trust_question_when_nobody_may_answer_it() {
+        let dir = crate::test_support::TestDir::new("pb", "acp-trust-no");
+        std::fs::create_dir_all(&dir).unwrap();
+        let home = crate::code::agents::home_dir().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let cases: [(&str, &std::path::Path, &[&str], bool); 4] = [
+            ("claude-code", &dir, &[], false),
+            ("cursor", &dir, &[], true),
+            ("cursor", &dir, &["--trust"], false),
+            ("cursor", &home, &[], false),
+        ];
+        for (agent, cwd, args, unattended) in cases {
+            let (_, events) = trust_refused(agent, cwd, args, false, unattended);
+            assert!(of_type(&events, "trustRequired").is_empty(), "{agent} {args:?} {unattended}: {events:?}");
+            assert_eq!(of_type(&events, "error").len(), 1, "{events:?}");
+        }
+    }
+
     /// Resume a session on an in-process agent that refuses `session/load` with `data` (and any new
     /// session). Returns the methods it was asked and every event sent.
     fn resume_refused_with(data: Value) -> (Vec<String>, String) {
@@ -1669,6 +1785,7 @@ mod tool_call_tests {
             })
         });
         let (_tx, thread) = super::spawn(SpawnSpec {
+            pin: None,
             sink: Arc::new(move |e: Envelope| seen.lock().unwrap().push(serde_json::to_string(&e).unwrap())),
             code_session_id: "cs".into(),
             agent: "patchbay".into(),
@@ -3074,9 +3191,15 @@ pub fn spawn(spec: SpawnSpec) -> (mpsc::UnboundedSender<AgentCmd>, std::thread::
                 }
             };
             let local = tokio::task::LocalSet::new();
+            let trusting = spec.launch.args.iter().any(|a| a == super::trust::FLAG);
+            let cwd = spec.cwd.to_string_lossy().into_owned();
             let result = local.block_on(&rt, run(spec, rx, cmds));
             if let Err(e) = result {
-                emit(&sink, &csid, CodeEvent::Error { message: format!("{e:#}") });
+                let mut message = format!("{e:#}");
+                if trusting && let Some(plain) = super::trust::unknown_flag_message(&cwd, &message) {
+                    message = plain;
+                }
+                emit(&sink, &csid, CodeEvent::Error { message });
             }
             emit(
                 &sink,
@@ -3094,6 +3217,7 @@ async fn run(
     cmds: mpsc::WeakUnboundedSender<AgentCmd>,
 ) -> Result<()> {
     let SpawnSpec {
+        pin,
         sink,
         code_session_id: csid,
         agent,
@@ -3172,6 +3296,11 @@ async fn run(
                 .no_window();
             #[cfg(unix)]
             cmd.process_group(0);
+            #[cfg(unix)]
+            if let Some(pin) = pin {
+                // SAFETY: the closure makes only async-signal-safe calls.
+                unsafe { cmd.pre_exec(move || super::trust::require_cwd(pin)) };
+            }
             #[cfg(test)]
             crate::test_support::isolate_tokio(&mut cmd);
             for k in &env_remove {
@@ -3182,7 +3311,15 @@ async fn run(
             }
             let mut child = cmd
                 .spawn()
-                .with_context(|| format!("start agent {}", program.display()))?;
+                .map_err(|e| {
+                    #[cfg(unix)]
+                    if pin.is_some() && e.raw_os_error() == Some(libc::ESTALE) {
+                        return anyhow!("The folder changed while Cursor was starting, so nothing was trusted. Press Restart to see it again.");
+                    }
+                    anyhow!(e).context(format!("start agent {}", program.display()))
+                })?;
+            #[cfg(not(unix))]
+            let _ = pin;
             let pgid = child.id();
             process_group.store(pgid.unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
             let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
@@ -3225,7 +3362,7 @@ async fn run(
         questions: questions.clone(),
         auto_approve,
         permission_mode: permission_mode.clone(),
-        unattended,
+        unattended: unattended.clone(),
         tool_calls: RefCell::default(),
         replaced_paths: RefCell::default(),
         native_worker: launched_as_worker && agent == "patchbay",
@@ -3236,7 +3373,7 @@ async fn run(
         acp_session: acp_session.clone(),
     };
     // Through the wire tap: it logs frames when asked, and passes on raw the ones ACP can't decode.
-    let (to_agent, from_agent) = super::wire::tap(super::wire::Tap { session: csid.clone(), agent }, stdin, stdout);
+    let (to_agent, from_agent) = super::wire::tap(super::wire::Tap { session: csid.clone(), agent: agent.clone() }, stdin, stdout);
     let (conn, io) = acp::ClientSideConnection::new(
         client,
         to_agent.compat_write(),
@@ -3343,6 +3480,7 @@ async fn run(
             &cwd_str,
             &mcp_servers,
             &session_meta,
+            &agent,
         ), &mut child, &mut rx, &mut startup_commands).await;
         let opened = match opened {
             StartupResult::Ready(opened) => opened,
@@ -3373,6 +3511,24 @@ async fn run(
                 return Err(e);
             }
             Err(OpenError::Auth(e)) => e,
+            Err(OpenError::Trust) => {
+                end_commands(&mut rx, &mut startup_commands, "the agent failed during startup");
+                if let Some(reply) = signing_in.take() {
+                    let _ = reply.send(Err(anyhow!("Cursor doesn't trust this folder")));
+                }
+                let home = super::agents::home_dir();
+                let folder = super::trust::resolve(&cwd);
+                // Nobody watches a scheduled run, and a start that already had the flag gains
+                // nothing from a second one.
+                let offer = !args.iter().any(|a| a == super::trust::FLAG)
+                    && !unattended()
+                    && folder.as_deref().is_some_and(|f| super::trust::offerable(f, home.as_deref()));
+                let folder = folder.unwrap_or_else(|| cwd_str.clone());
+                if offer {
+                    emit(&sink, &csid, CodeEvent::TrustRequired { folder: folder.clone() });
+                }
+                return Err(anyhow!(super::trust::refusal_message(&folder, offer, home.as_deref())));
+            }
         };
         let message = auth_message(&e, &init_v, login_hint, false);
         if auth_methods.is_empty() {
@@ -4716,7 +4872,8 @@ fn terminal_auth_command(
     let (program, args) = match meta["command"].as_str().filter(|c| !c.is_empty()) {
         Some(command) => (command.to_owned(), strings(&meta["args"])),
         None => {
-            let mut args = launch_args.to_vec();
+            // Trust was answered for one agent start, not for a sign-in terminal.
+            let mut args: Vec<String> = launch_args.iter().filter(|a| *a != super::trust::FLAG).cloned().collect();
             args.extend(strings(&method["args"]));
             (program.to_string_lossy().into_owned(), args)
         }
@@ -5106,6 +5263,8 @@ fn pick_rewind_point(points: &[RewindPoint], ordinal: usize, text: &str) -> Opti
 enum OpenError {
     /// ACP `auth_required`: the agent wants a sign-in first.
     Auth(acp::Error),
+    /// Cursor doesn't trust the folder (`trust`).
+    Trust,
     Other(anyhow::Error),
 }
 
@@ -5118,6 +5277,7 @@ async fn open_session(
     cwd: &str,
     mcp_servers: &[Value],
     meta: &Value,
+    agent: &str,
 ) -> std::result::Result<(String, Value, bool), OpenError> {
     if let Some(sid) = resume {
         let req: acp::LoadSessionRequest = from_json(
@@ -5127,6 +5287,8 @@ async fn open_session(
         match conn.load_session(req).await {
             Ok(resp) => return Ok((sid.to_owned(), serde_json::to_value(&resp).unwrap_or_default(), true)),
             Err(e) if is_auth_required(&e) => return Err(OpenError::Auth(e)),
+            // Keeps the session to resume: the start after a trust click loads it.
+            Err(e) if super::trust::is_refusal(agent, &e.to_string()) => return Err(OpenError::Trust),
             // A new session here would drop the conversation and hide why.
             Err(e) if is_model_removed(&e) => {
                 return Err(OpenError::Other(anyhow!(
@@ -5154,6 +5316,7 @@ async fn open_session(
             Ok((resp.session_id.to_string(), v, false))
         }
         Err(e) if is_auth_required(&e) => Err(OpenError::Auth(e)),
+        Err(e) if super::trust::is_refusal(agent, &e.to_string()) => Err(OpenError::Trust),
         Err(e) => Err(OpenError::Other(anyhow!("session/new failed: {e}"))),
     }
 }
@@ -5346,7 +5509,7 @@ pub(crate) mod tests {
             { "type": "terminal", "id": "meta", "name": "Meta",
               "_meta": { "terminal-auth": { "command": "/usr/bin/node", "args": ["/x/acp.js", "--cli"], "label": "Login" } } },
         ] });
-        let launch_args = ["-y".to_owned(), "adapter@1".to_owned()];
+        let launch_args = ["-y".to_owned(), "adapter@1".to_owned(), super::super::trust::FLAG.to_owned()];
         let env = [("HOME".to_owned(), "/h".to_owned())];
         let remove = ["SECRET".to_owned()];
         let run = |id: &str| terminal_auth_command(&init, id, "npx".as_ref(), &launch_args, &env, &remove);
@@ -6266,6 +6429,7 @@ for line in sys.stdin:
         let events: Events = Arc::default();
         let ev = events.clone();
         let (tx, thread) = super::spawn(SpawnSpec {
+            pin: None,
             sink: Arc::new(move |e: Envelope| ev.lock().unwrap().push(e.event)),
             code_session_id: "cs".into(),
             agent: "fake".into(),
@@ -9160,6 +9324,7 @@ for line in sys.stdin:
         crate::test_support::isolate_agent_world();
         let host = Arc::new(LimitHost { base_url, dir: dir.to_path_buf() });
         super::spawn(SpawnSpec {
+            pin: None,
             sink,
             code_session_id: id.into(),
             agent: "patchbay".into(),

@@ -165,6 +165,8 @@ export interface CodeState {
   approvalGaps: string[];
   /** The agent waits for a sign-in: before it starts a session, or mid-session. */
   auth: { message: string; methods: AuthChoice[] } | null;
+  /** The folder a person is being asked to trust, so that Cursor can start in it. */
+  trust: string | null;
   /** The host reported this turn quiet that many seconds ago (`lib/stall.ts`); null otherwise. */
   stalled: number | null;
   /** Prompts waiting for the running turn to end. */
@@ -247,6 +249,7 @@ export const emptyCode = (): CodeState => ({
   extensions: { statusLine: false, rewind: false },
   approvalGaps: [],
   auth: null,
+  trust: null,
   stalled: null,
   queued: [],
   restore: null,
@@ -633,6 +636,8 @@ interface Store {
   catalogRev: number;
   /** (Re)start the agent for a code session, showing the cached transcript meanwhile. */
   startAgent: (id: string) => Promise<void>;
+  /** A person's answer to the trust card: `true` restarts the agent trusting the folder shown. */
+  answerTrust: (id: string, trust: boolean) => Promise<void>;
   restartStaleAgents: () => void;
   settingsOpen: boolean;
   /** The Scheduled page overlay (desktop app on its own backend only). */
@@ -1079,6 +1084,8 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
         permissions: e.state === "exited" ? [] : s.permissions,
         questions: e.state === "exited" ? [] : s.questions,
         auth: e.state === "exited" ? null : s.auth,
+        // A start from anywhere answers the trust card. The refused start's own "exited" keeps it.
+        trust: e.state === "exited" ? s.trust : null,
         // The agent's queue goes with it; this window gets back what it wrote.
         queued: e.state === "exited" ? [] : s.queued,
         restore: e.state === "exited" ? handBack(s.restore, s.queued, useStore.getState().mesh?.nodeId) : s.restore,
@@ -1135,6 +1142,7 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
         extensions: e.extensions ?? { statusLine: false, rewind: false },
         approvalGaps: e.approvalGaps ?? [],
         auth: null,
+        trust: null,
         questions: [],
       };
       if (next.placeholder) {
@@ -1158,6 +1166,10 @@ function stepCodeEvent(id: string, s: CodeState, e: Exclude<CodeEvent, { type: "
       break;
     case "authResolved":
       next = { ...s, auth: null };
+      break;
+    case "trustRequired":
+      next = { ...s, trust: e.folder };
+      notifyCode(id, "is asking to trust a folder");
       break;
     case "approvalGaps":
       next = { ...s, approvalGaps: e.gaps ?? [] };
@@ -1510,6 +1522,18 @@ export const useStore = create<Store>((set, get) => ({
   bumpAgentConfig: () => {
     set((st) => ({ agentConfigRev: st.agentConfigRev + 1 }));
     get().restartStaleAgents();
+  },
+  answerTrust: async (id, trust) => {
+    const folder = get().code[id]?.trust;
+    if (!folder) return;
+    set((st) => ({ code: { ...st.code, [id]: { ...st.code[id], trust: null } } }));
+    if (!trust) return;
+    try {
+      await api.codeTrustFolder(id, folder);
+    } catch (e) {
+      get().applyCodeEvent(id, { type: "error", message: errorText(e) });
+      get().applyCodeEvent(id, { type: "status", state: "exited", message: null });
+    }
   },
   startAgent: async (id) => {
     flushCodeEvents(id);
